@@ -25,6 +25,9 @@ the minor.
   `BenchmarkCompress`, and `LZO_COMPARE_LZOP=1 go test -run TestCompareLzop`
   for the table against `lzop -1` and `lzop -3`.
 
+- First external dependency: `github.com/go-simd/adler32 v0.3.0`, which
+  computes the per-block Adler-32 of the lzop writer.
+
 ### Changed
 
 - The package is no longer decoder-only: the "Decoder only" rationale in
