@@ -3,7 +3,7 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
-## Unreleased
+## v0.5.0 - 2026-12-19
 
 ### Added
 
@@ -24,6 +24,9 @@ the minor.
   instruction-class coverage check, the output bound asserted. Benchmarks:
   `BenchmarkCompress`, and `LZO_COMPARE_LZOP=1 go test -run TestCompareLzop`
   for the table against `lzop -1` and `lzop -3`.
+
+- First external dependency: `github.com/go-simd/adler32 v0.3.0`, which
+  computes the per-block Adler-32 of the lzop writer.
 
 ### Changed
 
