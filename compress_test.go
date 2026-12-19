@@ -359,6 +359,32 @@ func TestWriterRoundTrip(t *testing.T) {
 	}
 }
 
+// TestWriterChunkedWrites feeds the writer in pieces that straddle block
+// boundaries, so a block is completed from the buffer (no lzop needed).
+func TestWriterChunkedWrites(t *testing.T) {
+	src := bytes.Repeat([]byte("chunked writes straddle blocks. "), 400)
+	for _, chunk := range []int{1, 5, 100, 1000} {
+		var buf bytes.Buffer
+		z, err := NewWriterSize(&buf, 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for p := src; len(p) > 0; {
+			n := min(chunk, len(p))
+			if _, err := z.Write(p[:n]); err != nil {
+				t.Fatal(err)
+			}
+			p = p[n:]
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := readAll(t, buf.Bytes()); !bytes.Equal(got, src) {
+			t.Fatalf("chunk=%d: mismatch", chunk)
+		}
+	}
+}
+
 func TestWriterStoresIncompressible(t *testing.T) {
 	rnd := make([]byte, 50000)
 	rand.New(rand.NewSource(5)).Read(rnd)
