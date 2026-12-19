@@ -149,6 +149,49 @@ func TestDecodeBlockEverySlack(t *testing.T) {
 	}
 }
 
+// Overlapping copies with a distance shorter than the length (a repeating
+// pattern of period 1..40, which the encoder turns into matches at offset
+// 1..40), and copies that end exactly on the last byte of dst: the output must
+// be the pattern, with capacity == length (an overrun panics) and with slack
+// either side of the fast loop's margin, and nothing past dst may change.
+func TestDecodeBlockOverlappingCopiesAtTheEnd(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 8))
+	for period := 1; period <= 40; period++ {
+		pat := make([]byte, period)
+		for i := range pat {
+			pat[i] = byte(r.Uint32())
+		}
+		for _, size := range []int{period + 4, 33, 100, 259, 300, 1000, 4099} {
+			want := make([]byte, size)
+			for i := range want {
+				want[i] = pat[i%period]
+			}
+			comp := Compress(nil, want)
+			for _, slack := range []int{0, 1, 15, 16, 17, 63, 64, 65} {
+				buf := make([]byte, size+slack+16)
+				for i := range buf {
+					buf[i] = 0xA5
+				}
+				dst := buf[: size+slack : size+slack]
+				n, err := DecodeBlock(dst, comp)
+				if err != nil || n != size || !bytes.Equal(dst[:n], want) {
+					t.Fatalf("period %d size %d slack %d: n=%d err=%v", period, size, slack, n, err)
+				}
+				for i := size + slack; i < len(buf); i++ {
+					if buf[i] != 0xA5 {
+						t.Fatalf("period %d size %d slack %d: wrote past dst at %d", period, size, slack, i)
+					}
+				}
+			}
+			// One byte short: refused, even though the last copy would have fit
+			// but for one byte.
+			if _, err := DecodeBlock(make([]byte, size-1), comp); !errors.Is(err, ErrShortDst) {
+				t.Fatalf("period %d size %d: short dst gave %v", period, size, err)
+			}
+		}
+	}
+}
+
 // A destination one byte too small is refused and nothing past it is touched.
 func TestDecodeBlockShortDst(t *testing.T) {
 	for name, blocks := range liblzo2Blocks(t) {

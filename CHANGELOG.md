@@ -3,6 +3,22 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
+## Unreleased
+
+### Changed
+
+- The lzop `Reader` decodes blocks with the fast `DecodeBlock` instead of the
+  instrumented reference decoder, which stays as the test oracle. Reading
+  an executable's worth of blocks (`BenchmarkReader/exe`, one core) drops from
+  30.5 ms to 12.4 ms (566 to 1396 MB/s), Go sources from 43.5 ms to 18.7 ms.
+  Every refusal is unchanged: the same corrupt, truncated, oversized and
+  checksum errors, enforced by the same bounds checks.
+
+### Added
+
+- `BenchmarkReader`, tests for short-distance overlapping copies and for copies
+  that end exactly on the last byte of the output buffer.
+
 ## v0.5.0 - 2026-12-19
 
 ### Added
