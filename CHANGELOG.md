@@ -3,7 +3,7 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
-## Unreleased
+## v0.5.0 - 2026-12-19
 
 ### Added
 
