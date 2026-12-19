@@ -3,6 +3,17 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
+## Unreleased
+
+### Changed
+
+- `Compress` hashes into a 12-bit table (16 KiB, resident in L1) instead of a
+  14-bit one (64 KiB): 1.28x faster on an x86-64 executable (52.7 to 41.3 ms for
+  17.3 MB, one core of a Ryzen 9 7950X) for 2 % less ratio (1.834 to 1.796, still
+  above `lzop -1`'s 1.777). Output blocks change; they remain valid LZO1X
+  (lzo#19).
+- `BenchmarkWriter`: the whole `Writer` over each corpus, with a ratio metric.
+
 ## v0.5.0 - 2026-12-19
 
 ### Added
