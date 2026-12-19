@@ -7,8 +7,9 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/go-compressions/lzo.svg)](https://pkg.go.dev/github.com/go-compressions/lzo)
 [![License](https://img.shields.io/badge/License-BSD--3--Clause-blue.svg)](LICENSE)
 
-A pure-Go (`CGO_ENABLED=0`, no third-party dependency) **decoder** for the
-**LZO1X** compressed bytestream and the **lzop** (`.lzo`) container.
+A pure-Go (`CGO_ENABLED=0`) **decoder and encoder** for the **LZO1X**
+compressed bytestream and the **lzop** (`.lzo`) container. The encoder is
+described under *Compressing*; the decoder API is:
 
 ```go
 func Decompress(src []byte, uncompressedLen int) ([]byte, error) // one LZO1X block
@@ -132,14 +133,40 @@ Now:
 accepted block exceeds it, so the 255 is checked rather than trusted, and
 `FuzzDecompress` no longer skips large lengths.
 
-## Decoder only
+## Compressing
 
-There is no compressor, on purpose. Writing `.lzo` serves nobody: every
-consumer of the format already reads gzip, zstd or xz, all of which compress
-better, and a second encoder would double the surface that has to be proved
-byte-exact while adding no capability a reader does not already give. Decoding
-is what lets Go programs open the `.lzo` files that already exist — Hadoop
-splits, firmware images, initramfs payloads, old archives.
+```go
+func Compress(dst, src []byte) []byte                        // append one LZO1X block
+func MaxCompressedLen(n int) int                             // worst case, -1 if it overflows int
+func NewWriter(w io.Writer) *Writer                          // an lzop stream, 256 KiB blocks
+func NewWriterSize(w io.Writer, size int) (*Writer, error)   // 1 byte .. 64 MiB blocks
+```
+
+This package was decoder-only at first. The reason it now writes is one
+consumer: U-Boot uImage headers carry `IH_COMP=lzo`, whose payload is an lzop
+container (magic `89 4c 5a 4f`), and `go-binfmt/fwimg` has to produce such
+images, not only read them.
+
+`Compress` is a fast, single-probe compressor in the role of LZO1X-1: a 14-bit
+hash of four bytes, one candidate per position, matches extended both ways, a
+skip step through incompressible data. It emits literal runs and the M2, M3 and
+M4 matches. Its output is **a valid LZO1X stream, not liblzo2's byte-for-byte
+output**; it is accepted by `Decompress`, `DecodeBlock` and `lzop -d`, and
+deterministic. The worst case is `n + n/16 + 67` bytes (`MaxCompressedLen`),
+asserted by the tests. `Writer` stores a block verbatim when compressing does
+not shrink it, writes the Adler-32 of each block's data, and refuses to write
+after `Close` (`ErrClosed`). `lzop -d` rejects blocks above 256 KiB ("block size
+too small"), so the default is exactly that; larger sizes are for readers that
+are not lzop.
+
+It was written from the same prose description as the decoder; the container
+header values (method 1, level 5, the version fields) were read off a stream
+lzop 1.04 wrote with no option, used as a black box; the flags word is our own
+choice (Unix, Adler-32 of each block's data).
+liblzo2, lzop's sources and Linux `lib/lzo/*.c` are GPL and were **not** opened.
+Speed and ratio against `lzop -1` and `lzop -3` are in the pull request that
+added it (`LZO_COMPARE_LZOP=1 go test -run TestCompareLzop` regenerates the
+table).
 
 ## How it works
 

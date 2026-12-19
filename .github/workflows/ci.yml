@@ -19,7 +19,17 @@ jobs:
       - uses: actions/setup-go@v7
         with: { go-version: '1.27.4' }
       - run: go vet ./...
-      - run: go test -race -v ./...
+      # One lane runs the differential tests against the real lzop(1), and fails
+      # (rather than skips) if it is missing: LZO_REQUIRE_LZOP turns the skip
+      # into a failure. Run as a black box; its sources are GPL and not read.
+      - name: install lzop
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y lzop
+      - name: go test
+        shell: bash
+        env:
+          LZO_REQUIRE_LZOP: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+        run: go test -race -v ./...
       - name: coverage gate (100%)
         shell: bash
         run: |

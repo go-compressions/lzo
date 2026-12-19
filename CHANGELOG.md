@@ -1,0 +1,32 @@
+# Changelog
+
+Versions follow [semver](https://semver.org); below v1, a breaking change bumps
+the minor.
+
+## Unreleased
+
+### Added
+
+- `Compress(dst, src []byte) []byte`: a clean-room LZO1X-1-style compressor
+  (single hash probe, M2/M3/M4 matches and literal runs). Its blocks decode with
+  `Decompress`, `DecodeBlock` and `lzop -d`; the output is not byte-identical to
+  liblzo2's.
+- `MaxCompressedLen(n int) int`: the documented worst-case block size,
+  `n + n/16 + 67`, or -1 when it does not fit an `int`.
+- `Writer`, `NewWriter`, `NewWriterSize`, `DefaultBlockSize`, `ErrBlockSize`,
+  `ErrClosed`: an lzop container writer (header version, method and level
+  fields as lzop 1.04 writes them, flags our own; incompressible blocks stored;
+  a second `Close` returns the first one's error). `Compress` requires `dst` and
+  `src` not to overlap. The container `U-Boot` reads for
+  uImage `IH_COMP=lzo`.
+- Tests: a differential corpus judged by this package's decoder and by
+  `lzop -dc`, a fuzz round trip (`FuzzCompressRoundTrip`, seeds committed), an
+  instruction-class coverage check, the output bound asserted. Benchmarks:
+  `BenchmarkCompress`, and `LZO_COMPARE_LZOP=1 go test -run TestCompareLzop`
+  for the table against `lzop -1` and `lzop -3`.
+
+### Changed
+
+- The package is no longer decoder-only: the "Decoder only" rationale in
+  `doc.go` and the README is replaced by the reason the encoder exists
+  (U-Boot uImage `IH_COMP=lzo`, for go-binfmt/fwimg).
