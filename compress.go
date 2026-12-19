@@ -24,11 +24,12 @@ const (
 //
 //	n + n/16 + 67
 //
-// The bound is not tight. The worst the encoder can do is a run of 19 literals
-// (one opcode byte, one length byte) followed by the cheapest match, which
-// costs one byte more than it saves; that is a growth of about n/22. The
-// n/16 and the constant are the margin the LZO1X literature uses, kept so
-// that a caller can size a buffer once and never see a reallocation.
+// The bound is not tight. A match of 4 bytes or more never costs more than it
+// saves (at least one byte saved), so growth comes from literals: a run of 19
+// literals costs 2 bytes of instruction (opcode and length byte), and a
+// following 4-byte M3 match saves 1, a steady growth of 1 byte per 23 input
+// bytes. n/16 and the constant leave a wide margin over that, so that a caller
+// can size a buffer once and never see a reallocation.
 //
 // It returns -1 if n is negative or if the bound does not fit in an int
 // (a 32-bit platform, an enormous n). Compress itself accepts any length;
@@ -47,7 +48,8 @@ func MaxCompressedLen(n int) int {
 // Compress appends to dst one LZO1X block holding the compression of src and
 // returns the extended slice. The block ends with the end-of-stream marker, so
 // [Decompress] and [DecodeBlock] accept it as is; the caller must remember
-// len(src), which an LZO1X block does not store.
+// len(src), which an LZO1X block does not store. dst and src must not overlap:
+// Compress(buf[:0], buf) corrupts the input while reading it.
 //
 // The compressor is the fast, single-probe kind (the role "LZO1X-1" plays):
 // one 14-bit hash table of the last position seen for each four bytes, one

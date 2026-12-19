@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -59,8 +60,11 @@ func compressCorpus() map[string][]byte {
 			c[fmt.Sprintf("edge-%d", n)] = b
 		}
 	}
-	// Distances at each instruction's limit: a 5-byte pattern, a gap of random
-	// bytes of exactly the distance minus its length, the pattern again.
+	// Distances at each instruction's limit: a 12-byte pattern, a gap of random
+	// bytes of exactly the distance minus its length, the pattern again. The
+	// encoder's skip step usually jumps over the second copy, so these cases
+	// do not reliably emit a match at the limit: TestCompressInstructionLimits
+	// is the test that does, with a zero gap.
 	for _, dist := range []int{1, 2, 3, 8, 2047, 2048, 2049, 2050, 16383, 16384, 16385, 16386, 32767, 32768, 49150, 49151, 49152, 49153, 60000} {
 		pat := []byte("PATTERN-0123")
 		gap := dist - len(pat)
@@ -100,6 +104,59 @@ func compressCorpus() map[string][]byte {
 		}
 	}
 	return c
+}
+
+// limitInput is a pattern of l bytes, a gap of zeros, the pattern again at
+// distance d, and a short tail. The zeros are one long match at distance 1, so
+// the encoder is in step-1 mode when the second copy arrives and finds it.
+func limitInput(d, l int, tail []byte) []byte {
+	pat := []byte("ABCDEFGHIJK")[:l]
+	src := append(bytes.Clone(pat), make([]byte, d-l)...)
+	return append(append(src, pat...), tail...)
+}
+
+// TestCompressInstructionLimits emits matches at every distance and length
+// limit of M2, M3 and M4, and asserts both that the block decodes and that the
+// match was really taken (the block is smaller than for the same input with the
+// second copy spoiled). It needs no lzop.
+func TestCompressInstructionLimits(t *testing.T) {
+	tail := []byte("zyxwvut")
+	for _, e := range []int{2048, 16384, 32768, 49151} {
+		for d := e - 3; d <= e+3; d++ {
+			for _, l := range []int{4, 8, 9, 10, 11} {
+				src := limitInput(d, l, tail)
+				out := Compress(nil, src)
+				got, err := Decompress(out, len(src))
+				if err != nil || !bytes.Equal(got, src) {
+					t.Errorf("distance %d length %d: err=%v", d, l, err)
+					continue
+				}
+				if d > maxDistM4 {
+					continue // out of range: no match is possible
+				}
+				spoiled := bytes.Clone(src)
+				for i := d; i < d+l; i++ {
+					spoiled[i] ^= 0xff // the whole second copy
+				}
+				if o := Compress(nil, spoiled); len(out) >= len(o) {
+					t.Errorf("distance %d length %d: no match taken (%d bytes, spoiled %d)", d, l, len(out), len(o))
+				}
+			}
+		}
+	}
+	// A literal run of 200..299 bytes opens the block, then one match: the
+	// boundaries of the opening-run encoding.
+	for n := 200; n < 300; n++ {
+		lits := make([]byte, n)
+		for i, x := 0, uint32(12345); i < n; i++ {
+			x = x*1664525 + 1013904223
+			lits[i] = byte(x>>24) | 1
+		}
+		src := append(lits, make([]byte, 3000)...)
+		if got, err := Decompress(Compress(nil, src), len(src)); err != nil || !bytes.Equal(got, src) {
+			t.Errorf("opening run %d: err=%v", n, err)
+		}
+	}
 }
 
 func TestCompressRoundTrip(t *testing.T) {
@@ -229,10 +286,59 @@ func TestCompressBoundAdversarial(t *testing.T) {
 func lzopPath(t *testing.T) string {
 	t.Helper()
 	p, err := exec.LookPath("lzop")
-	if err != nil {
-		t.Skip("lzop not on PATH")
-	}
+	lzopMissing(t, err, os.Getenv("LZO_REQUIRE_LZOP") != "")
 	return p
+}
+
+// skipFailer is the part of *testing.T lzopMissing uses.
+type skipFailer interface {
+	Helper()
+	Fatal(args ...any)
+	Skip(args ...any)
+}
+
+// lzopMissing turns a failed lookup into a skip, or into a failure when the
+// environment promises lzop (LZO_REQUIRE_LZOP set, as on the CI lane that
+// installs it): a lane that should run the differential tests must not pass
+// by silently skipping them. It is a function of its arguments so both
+// outcomes are tested whether or not this machine has lzop.
+func lzopMissing(t skipFailer, err error, require bool) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if require {
+		t.Fatal("lzop not on PATH, but LZO_REQUIRE_LZOP is set: ", err)
+		return // a real Fatal does not return; a recorder's does
+	}
+	t.Skip("lzop not on PATH")
+}
+
+type recordedT struct{ fatal, skip, helper bool }
+
+func (r *recordedT) Helper()      { r.helper = true }
+func (r *recordedT) Fatal(...any) { r.fatal = true }
+func (r *recordedT) Skip(...any)  { r.skip = true }
+
+func TestLzopMissing(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		require     bool
+		fatal, skip bool
+	}{
+		{"found", nil, false, false, false},
+		{"found, required", nil, true, false, false},
+		{"absent", errors.New("x"), false, false, true},
+		{"absent, required", errors.New("x"), true, true, false},
+	}
+	for _, c := range cases {
+		r := &recordedT{}
+		lzopMissing(r, c.err, c.require)
+		if r.fatal != c.fatal || r.skip != c.skip {
+			t.Errorf("%s: fatal=%v skip=%v, want fatal=%v skip=%v", c.name, r.fatal, r.skip, c.fatal, c.skip)
+		}
+	}
 }
 
 // lzopDecode feeds an lzop stream to `lzop -dc` and returns its output.
@@ -413,6 +519,11 @@ func TestWriterEmptyStreamIsHeaderAndTerminator(t *testing.T) {
 	if len(readAll(t, buf.Bytes())) != 0 {
 		t.Fatal("not empty")
 	}
+	// After the 9-byte magic: version, library version, needed version, then
+	// method 1 and level 5, what lzop 1.04 writes by default.
+	if s := buf.Bytes(); s[9+6] != 1 || s[9+7] != 5 {
+		t.Errorf("method %d level %d, want 1 and 5", s[9+6], s[9+7])
+	}
 }
 
 func TestWriterBlockSizeRange(t *testing.T) {
@@ -540,6 +651,17 @@ func TestWriterErrorsAreSticky(t *testing.T) {
 			t.Fatalf("empty close at=%d: %d writes", at, w.calls)
 		}
 	}
+	// A second Close after a failed one writes nothing and returns that error.
+	w = &failAfter{n: 1}
+	z = NewWriter(w)
+	z.Write([]byte("abc"))
+	if err := z.Close(); !errors.Is(err, errBoom) {
+		t.Fatal(err)
+	}
+	before := w.calls
+	if err := z.Close(); !errors.Is(err, errBoom) || w.calls != before {
+		t.Fatalf("second close after failure: %v, %d writes after %d", err, w.calls, before)
+	}
 	// A second Close after success writes nothing.
 	w = &failAfter{n: 100}
 	z = NewWriter(w)
@@ -547,7 +669,7 @@ func TestWriterErrorsAreSticky(t *testing.T) {
 	if err := z.Close(); err != nil {
 		t.Fatal(err)
 	}
-	before := w.calls
+	before = w.calls
 	if err := z.Close(); err != nil || w.calls != before {
 		t.Fatalf("second close: %v, %d writes after %d", err, w.calls, before)
 	}

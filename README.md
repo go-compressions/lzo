@@ -160,7 +160,9 @@ too small"), so the default is exactly that; larger sizes are for readers that
 are not lzop.
 
 It was written from the same prose description as the decoder; the container
-header values were read off a stream lzop 1.04 wrote, used as a black box.
+header values (method 1, level 5, the version fields) were read off a stream
+lzop 1.04 wrote with no option, used as a black box; the flags word is our own
+choice (Unix, Adler-32 of each block's data).
 liblzo2, lzop's sources and Linux `lib/lzo/*.c` are GPL and were **not** opened.
 Speed and ratio against `lzop -1` and `lzop -3` are in the pull request that
 added it (`LZO_COMPARE_LZOP=1 go test -run TestCompareLzop` regenerates the

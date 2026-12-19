@@ -33,8 +33,9 @@
 // length fields hold it. Its output is a valid LZO1X stream, not a reproduction
 // of liblzo2's output, and the two differ byte for byte; the test is that every
 // stream decodes, here and in lzop(1), to exactly the input. The lzop container
-// header fields it writes were read off a stream that lzop 1.04 wrote, as a
-// black box. Nothing from liblzo2, lzop's sources or the Linux lib/lzo/*.c was
+// header fields it writes (method 1, level 5, the versions) were read off a
+// stream that lzop 1.04 wrote with no option, as a black box; its flags word
+// is our own choice. Nothing from liblzo2, lzop's sources or the Linux lib/lzo/*.c was
 // opened; they are GPL, and this package is BSD-3-Clause.
 //
 // The worst-case output size is [MaxCompressedLen]. lzop(1) refuses, on

@@ -13,8 +13,9 @@ import (
 // the size lzop(1) uses unless told otherwise.
 const DefaultBlockSize = 256 << 10
 
-// ErrBlockSize reports a block size that is not in 1..64 MiB, the range of
-// block sizes this package's reader (and lzop) accepts.
+// ErrBlockSize reports a block size that is not in 1..64 MiB, the range this
+// package's reader accepts. lzop(1) itself refuses blocks above 256 KiB, so use
+// [DefaultBlockSize] or less for streams that lzop must read.
 var ErrBlockSize = errors.New("lzo: block size out of range")
 
 // ErrClosed reports a Write to a [Writer] that has been closed.
@@ -50,16 +51,18 @@ func NewWriterSize(w io.Writer, blockSize int) (*Writer, error) {
 }
 
 // The header this writer emits, field by field. Values were taken from the
-// header of a stream written by lzop 1.04 at its default level, inspected as a
-// black box: version 0x1040, library version 0x20a0, version needed 0x0940,
-// method 1 (LZO1X_1), level 3, flags 0x03000001 (Unix, Adler-32 of each block's
-// uncompressed data), mode 0, mtime 0, no name.
+// header of a stream written by lzop 1.04 with no option, inspected as a black
+// box: version 0x1040, library version 0x20a0, version needed 0x0940, method 1
+// (LZO1X_1), level 5 (what lzop writes by default). The flags are ours:
+// 0x03000001 (Unix, Adler-32 of each block's uncompressed data; lzop adds a
+// name/mode/mtime for a file, which a stream has no use for), mode 0, mtime 0,
+// no name.
 const (
 	hdrVersion       = 0x1040
 	hdrLibVersion    = 0x20a0
 	hdrVersionNeeded = 0x0940
 	hdrMethod        = 1
-	hdrLevel         = 3
+	hdrLevel         = 5
 	hdrFlags         = 0x03000000 | fAdler32D
 )
 
@@ -123,10 +126,10 @@ func (z *Writer) Write(p []byte) (int, error) {
 }
 
 // Close writes the last partial block and the end-of-stream marker. A second
-// Close returns nil.
+// Close writes nothing and returns the error of the first, nil if it succeeded.
 func (z *Writer) Close() error {
 	if z.closed {
-		return nil
+		return z.err
 	}
 	z.closed = true
 	if z.err != nil {

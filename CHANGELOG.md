@@ -14,8 +14,10 @@ the minor.
 - `MaxCompressedLen(n int) int`: the documented worst-case block size,
   `n + n/16 + 67`, or -1 when it does not fit an `int`.
 - `Writer`, `NewWriter`, `NewWriterSize`, `DefaultBlockSize`, `ErrBlockSize`,
-  `ErrClosed`: an lzop container writer (header and block checksums as lzop 1.04
-  writes them; incompressible blocks stored). The container `U-Boot` reads for
+  `ErrClosed`: an lzop container writer (header version, method and level
+  fields as lzop 1.04 writes them, flags our own; incompressible blocks stored;
+  a second `Close` returns the first one's error). `Compress` requires `dst` and
+  `src` not to overlap. The container `U-Boot` reads for
   uImage `IH_COMP=lzo`.
 - Tests: a differential corpus judged by this package's decoder and by
   `lzop -dc`, a fuzz round trip (`FuzzCompressRoundTrip`, seeds committed), an
