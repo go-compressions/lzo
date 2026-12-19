@@ -407,11 +407,12 @@ func TestWriterWriteAfterClose(t *testing.T) {
 }
 
 // failAfter fails the n-th Write.
-type failAfter struct{ n int }
+type failAfter struct{ n, calls int }
 
 var errBoom = errors.New("boom")
 
 func (f *failAfter) Write(p []byte) (int, error) {
+	f.calls++
 	f.n--
 	if f.n < 0 {
 		return 0, errBoom
@@ -440,24 +441,84 @@ func TestWriterErrorsAreSticky(t *testing.T) {
 		if err2 := z.Close(); !errors.Is(err2, errBoom) {
 			t.Fatalf("at=%d: close after failure: %v", at, err2)
 		}
+		// Nothing may reach the destination after its first failure.
+		if w.calls != at+1 {
+			t.Fatalf("at=%d: %d writes reached the destination, want %d", at, w.calls, at+1)
+		}
 	}
-	// Close with data pending and a failing header.
-	z := NewWriter(&failAfter{n: 0})
+	// Close with a failing header.
+	w := &failAfter{n: 0}
+	z := NewWriter(w)
 	if err := z.Close(); !errors.Is(err, errBoom) {
 		t.Fatalf("close header: %v", err)
 	}
-	// A block completed from the buffer fails.
-	z, _ = NewWriterSize(&failAfter{n: 1}, 8)
+	if w.calls != 1 {
+		t.Fatalf("close header: %d writes", w.calls)
+	}
+	// A block completed from the buffer fails; nothing follows it.
+	w = &failAfter{n: 1}
+	z, _ = NewWriterSize(w, 8)
 	if _, err := z.Write([]byte("abc")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := z.Write([]byte("defgh")); !errors.Is(err, errBoom) {
 		t.Fatalf("buffered block: %v", err)
 	}
-	z = NewWriter(&failAfter{n: 1})
+	if w.calls != 2 {
+		t.Fatalf("buffered block: %d writes", w.calls)
+	}
+	// Failing at the header, the block header and the payload, for a direct
+	// block and for a buffered one: each stops at the first failure.
+	for at := 0; at < 3; at++ {
+		w = &failAfter{n: at}
+		z, _ = NewWriterSize(w, 8)
+		z.Write([]byte("abcdefgh"))
+		z.Write([]byte("abcdefgh"))
+		if w.calls != at+1 {
+			t.Fatalf("direct at=%d: %d writes", at, w.calls)
+		}
+		w = &failAfter{n: at}
+		z, _ = NewWriterSize(w, 8)
+		z.Write([]byte("abcd"))
+		z.Write([]byte("efgh"))
+		z.Write([]byte("abcdefgh"))
+		if w.calls != at+1 {
+			t.Fatalf("buffered at=%d: %d writes", at, w.calls)
+		}
+	}
+	// Close fails in the pending block, then in the terminator.
+	for at := 1; at < 4; at++ {
+		w = &failAfter{n: at}
+		z = NewWriter(w)
+		z.Write([]byte("abc"))
+		if err := z.Close(); !errors.Is(err, errBoom) {
+			t.Fatalf("close at=%d: %v", at, err)
+		}
+		if w.calls != at+1 {
+			t.Fatalf("close at=%d: %d writes", at, w.calls)
+		}
+	}
+	// Close without any Write: header failure, then terminator failure.
+	for at := 0; at < 2; at++ {
+		w = &failAfter{n: at}
+		z = NewWriter(w)
+		if err := z.Close(); !errors.Is(err, errBoom) {
+			t.Fatalf("empty close at=%d: %v", at, err)
+		}
+		if w.calls != at+1 {
+			t.Fatalf("empty close at=%d: %d writes", at, w.calls)
+		}
+	}
+	// A second Close after success writes nothing.
+	w = &failAfter{n: 100}
+	z = NewWriter(w)
 	z.Write([]byte("abc"))
-	if err := z.Close(); !errors.Is(err, errBoom) {
-		t.Fatalf("close block: %v", err)
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := w.calls
+	if err := z.Close(); err != nil || w.calls != before {
+		t.Fatalf("second close: %v, %d writes after %d", err, w.calls, before)
 	}
 }
 
