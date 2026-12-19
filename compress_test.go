@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"math/rand"
-	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -25,7 +24,10 @@ func compressCorpus() map[string][]byte {
 	repeat := func(unit string, n int) []byte {
 		return bytes.Repeat([]byte(unit), n/len(unit)+1)[:n]
 	}
-	text, _ := os.ReadFile("testdata/text.txt")
+	text, err := corpus.ReadFile("testdata/text.txt")
+	if err != nil {
+		panic(err)
+	}
 	c := map[string][]byte{
 		"empty":      {},
 		"one":        {7},
@@ -141,7 +143,7 @@ func TestCompressAppends(t *testing.T) {
 
 func TestCompressRatio(t *testing.T) {
 	// A compressor that always stored literals would pass every round trip.
-	text, _ := os.ReadFile("testdata/text.txt")
+	text := fixture(t, "text.txt")
 	if got := len(Compress(nil, text)); got*2 > len(text) {
 		t.Errorf("text: %d -> %d, want better than 2:1", len(text), got)
 	}
