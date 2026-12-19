@@ -3,22 +3,18 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
-## Unreleased
+## v0.5.1 - 2026-12-20
 
 ### Changed
 
 - The lzop `Reader` decodes blocks with the fast `DecodeBlock` instead of the
   instrumented reference decoder, which stays as the test oracle. Reading
-  an executable's worth of blocks (`BenchmarkReader/exe`, one core) drops from
-  30.5 ms to 12.4 ms (566 to 1396 MB/s), Go sources from 43.5 ms to 18.7 ms.
+  the streams this package's `Writer` now produces (`BenchmarkReader`, in
+  library, one core of a Ryzen 9 7950X, median of 5 interleaved rounds): an
+  x86-64 executable (17.3 MB) drops from 30.3 ms to 12.2 ms (571 to 1415 MB/s,
+  2.5x), Go sources from 42.6 ms to 18.4 ms (788 to 1824 MB/s, 2.3x).
   Every refusal is unchanged: the same corrupt, truncated, oversized and
   checksum errors, enforced by the same bounds checks.
-
-### Added
-
-- `BenchmarkReader`, tests for short-distance overlapping copies and for copies
-  that end exactly on the last byte of the output buffer.
-
 - `Compress` hashes into a 12-bit table (16 KiB, resident in L1) instead of a
   14-bit one (64 KiB), and its skip step through incompressible data grows as
   `(i-lit)>>6` instead of `>>5`. In library, one
@@ -26,9 +22,22 @@ the minor.
   from 52.7 to 43.8 ms (1.20x) with the ratio 1.834 to 1.838, and over a tar of
   Go sources from 63.9 to 62.5 ms (1.02x) with the ratio 3.879 to 3.809 (1.8 %
   less). Output blocks change; they remain valid LZO1X (lzo#19).
-- `BenchmarkWriter`: the whole `Writer` over each corpus, with a ratio metric.
-- `TestCompressRatioFloor` pins the compressed size of two deterministic corpora,
-  so a change of `hashBits` or of the skip shift cannot go unnoticed.
+
+### Added
+
+- `BenchmarkReader`, `BenchmarkWriter` (the whole `Writer` over each corpus,
+  with a ratio metric), tests for short-distance overlapping copies and for
+  copies that end exactly on the last byte of the output buffer, and
+  `Reader`-level tests for a block that decodes to more bytes than promised,
+  for bytes after the end-of-stream marker, and for bitstream version 1.
+- `TestCompressRatioFloor` pins the compressed size of two deterministic corpora
+  within one percent of the 12-bit, `>>6` output. A 14-bit table (15 to 17 %
+  smaller output), a skip shift of 5 (8.6 % bigger) and shifts of 7 and 8 (1.3
+  and 1.4 % smaller) each fail it; other changes of the compressor that move the
+  size by less than that are not caught.
+- The nightly fuzz job passes `-fuzzminimizetime=10x` to `go test`: with the
+  default, the engine can spend nearly all of `-fuzztime` minimising the large
+  seeds of `FuzzDecodeBlockVsReference` and execute nothing.
 
 ## v0.5.0 - 2026-12-19
 

@@ -101,8 +101,10 @@ const (
 	numOpClasses
 )
 
-// decoder holds one in-progress LZO1X block. It is reused across the blocks of
-// an lzop stream so that hits accumulate over the whole stream.
+// decoder is the careful reference decoder of one LZO1X block: it counts the
+// instruction classes it meets in hits. Only tests use it now, as the oracle
+// against which DecodeBlock is checked; the Reader and Decompress go through
+// DecodeBlock.
 type decoder struct {
 	src  []byte
 	dst  []byte
