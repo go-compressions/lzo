@@ -102,7 +102,7 @@ func Compress(dst, src []byte) []byte {
 					continue
 				}
 			}
-			i += 1 + (i-lit)>>5
+			i += 1 + (i-lit)>>6
 		}
 	}
 	e.literals(src[lit:])
