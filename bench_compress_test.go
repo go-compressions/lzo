@@ -67,6 +67,26 @@ func BenchmarkCompress(b *testing.B) {
 	}
 }
 
+// BenchmarkWriter times the whole lzop writer (256 KiB blocks, Adler-32, stored
+// fallback) over each corpus in one piece, the unit in which lzop -1 is
+// measured, and reports the compression ratio next to the speed.
+func BenchmarkWriter(b *testing.B) {
+	for name, src := range benchCorpora(b) {
+		b.Run(name, func(b *testing.B) {
+			cw := &countWriter{}
+			b.SetBytes(int64(len(src)))
+			b.ReportAllocs()
+			for b.Loop() {
+				*cw = countWriter{}
+				z := NewWriter(cw)
+				z.Write(src)
+				z.Close()
+			}
+			b.ReportMetric(float64(len(src))/float64(cw.n), "ratio")
+		})
+	}
+}
+
 // TestCompareLzop prints the table of the PR: ratio and MB/s of this package's
 // Writer and of lzop -1 / lzop -3 on the same inputs, single core, interleaved
 // rounds, best of N. It is an experiment, not a check, so it runs only when
