@@ -472,7 +472,10 @@ func TestWriterErrorsAreSticky(t *testing.T) {
 	for at := 0; at < 3; at++ {
 		w = &failAfter{n: at}
 		z, _ = NewWriterSize(w, 8)
-		z.Write([]byte("abcdefgh"))
+		n, err := z.Write([]byte("abcdefgh"))
+		if at > 0 && (!errors.Is(err, errBoom) || n != 0) {
+			t.Fatalf("direct at=%d: Write returned %d, %v", at, n, err)
+		}
 		z.Write([]byte("abcdefgh"))
 		if w.calls != at+1 {
 			t.Fatalf("direct at=%d: %d writes", at, w.calls)
