@@ -147,8 +147,8 @@ consumer: U-Boot uImage headers carry `IH_COMP=lzo`, whose payload is an lzop
 container (magic `89 4c 5a 4f`), and `go-binfmt/fwimg` has to produce such
 images, not only read them.
 
-`Compress` is a fast, single-probe compressor in the role of LZO1X-1: a 14-bit
-hash of four bytes, one candidate per position, matches extended both ways, a
+`Compress` is a fast, single-probe compressor in the role of LZO1X-1: a 12-bit
+hash of four bytes (a 16 KiB table, resident in L1), one candidate per position, matches extended both ways, a
 skip step through incompressible data. It emits literal runs and the M2, M3 and
 M4 matches. Its output is **a valid LZO1X stream, not liblzo2's byte-for-byte
 output**; it is accepted by `Decompress`, `DecodeBlock` and `lzop -d`, and

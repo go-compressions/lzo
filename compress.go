@@ -12,7 +12,7 @@ import (
 // 16384 + 2^15 - 1, and the end-of-stream marker owns distance 16384 of that
 // instruction, so a real M4 match is at least 16385 back.
 const (
-	hashBits = 14
+	hashBits = 12
 
 	maxDistM2 = 2048  // 01LDDDSS / 1LLDDDSS plus one byte: 11 bits of distance
 	maxDistM3 = 16384 // 001LLLLL plus LE16: 14 bits of distance
@@ -52,7 +52,8 @@ func MaxCompressedLen(n int) int {
 // Compress(buf[:0], buf) corrupts the input while reading it.
 //
 // The compressor is the fast, single-probe kind (the role "LZO1X-1" plays):
-// one 14-bit hash table of the last position seen for each four bytes, one
+// one 12-bit hash table (16 KiB, which stays in the L1 data cache) of the last
+// position seen for each four bytes, one
 // candidate per position, matches extended in both directions, a skip step
 // that grows through incompressible data. It emits only the M2, M3 and M4 match
 // instructions and literal runs, never the 2-byte "M1" form, which buys a
@@ -101,7 +102,7 @@ func Compress(dst, src []byte) []byte {
 					continue
 				}
 			}
-			i += 1 + (i-lit)>>5
+			i += 1 + (i-lit)>>6
 		}
 	}
 	e.literals(src[lit:])

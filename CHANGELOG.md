@@ -19,6 +19,17 @@ the minor.
 - `BenchmarkReader`, tests for short-distance overlapping copies and for copies
   that end exactly on the last byte of the output buffer.
 
+- `Compress` hashes into a 12-bit table (16 KiB, resident in L1) instead of a
+  14-bit one (64 KiB), and its skip step through incompressible data grows as
+  `(i-lit)>>6` instead of `>>5`. In library, one
+  core of a Ryzen 9 7950X, the `Writer` over an x86-64 executable (17.3 MB) goes
+  from 52.7 to 43.8 ms (1.20x) with the ratio 1.834 to 1.838, and over a tar of
+  Go sources from 63.9 to 62.5 ms (1.02x) with the ratio 3.879 to 3.809 (1.8 %
+  less). Output blocks change; they remain valid LZO1X (lzo#19).
+- `BenchmarkWriter`: the whole `Writer` over each corpus, with a ratio metric.
+- `TestCompressRatioFloor` pins the compressed size of two deterministic corpora,
+  so a change of `hashBits` or of the skip shift cannot go unnoticed.
+
 ## v0.5.0 - 2026-12-19
 
 ### Added
