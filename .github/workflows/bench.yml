@@ -1,0 +1,25 @@
+name: bench
+# On demand only: it never runs on a push or a pull request, so it adds no CI
+# time. It exists to put the DecodeBlock rows of go-compressions/lzo#9 on a real
+# arm64 host (a GitHub ubuntu-24.04-arm runner). The raw `go test -bench` output
+# is printed as is, ready for benchstat; the runner is shared, so read the spread
+# and never a single figure.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version: '1.27.4' }
+      - name: toolchain
+        run: go version
+      - name: cpu model
+        run: lscpu
+      - name: load
+        run: uptime
+      - name: DecodeBlock, 4 KiB and 128 KiB blocks
+        run: go test -run '^$' -bench 'BenchmarkDecodeBlock' -benchmem -count 10 .
