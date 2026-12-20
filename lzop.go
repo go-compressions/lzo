@@ -84,7 +84,9 @@ type reader struct {
 	r     io.Reader
 	flags uint32
 
-	dec   decoder
+	// observe, set by tests only, sees every compressed block with its output.
+	observe func(comp, plain []byte)
+
 	plain []byte // scratch holding the decompressed bytes of the current block
 	comp  []byte // scratch holding the compressed bytes of the current block
 	block []byte // the current block's bytes: a view of plain or of comp
@@ -319,12 +321,11 @@ func (z *reader) nextBlock() error {
 		plain = z.comp
 	} else {
 		z.plain = grow(z.plain, int(plainLen))
-		z.dec.reset(z.comp, z.plain)
-		if err := z.dec.run(); err != nil {
+		if err := decodeExact(z.plain, z.comp); err != nil {
 			return err
 		}
-		if err := z.dec.finish(); err != nil {
-			return err
+		if z.observe != nil {
+			z.observe(z.comp, z.plain)
 		}
 		plain = z.plain
 	}

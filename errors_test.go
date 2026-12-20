@@ -237,6 +237,22 @@ func TestNewReaderRejects(t *testing.T) {
 	}
 }
 
+// m3Run33 is an M3 match of 33 bytes one byte back: it repeats the last byte.
+var m3Run33 = []byte{0x3F, 0x00, 0x00}
+
+// readerBlock returns the "method-1" stream with its one block replaced by the
+// given payload, which is promised to decode to plain bytes. The data checksum
+// is bogus on purpose.
+func readerBlock(t testing.TB, plain int, payload []byte) []byte {
+	t.Helper()
+	s := bytes.Clone(base(t, "method-1")[:offBlock])
+	s = binary.BigEndian.AppendUint32(s, uint32(plain))
+	s = binary.BigEndian.AppendUint32(s, uint32(len(payload)))
+	s = binary.BigEndian.AppendUint32(s, 0xDEADBEEF)
+	s = append(s, payload...)
+	return binary.BigEndian.AppendUint32(s, 0) // the terminator
+}
+
 func TestReadRejects(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -322,6 +338,20 @@ func TestReadRejects(t *testing.T) {
 				binary.BigEndian.Uint32(s[offBlock:])+1)
 			return s
 		}, ErrCorrupt},
+		// The three cases below go through the Reader and not only through
+		// Decompress, so that a Reader which stopped using the shared exact-length
+		// decode would be caught. The block is six literals then a 33-byte match
+		// one byte back, 39 bytes in all, and carries a bogus data checksum: the
+		// decoder must refuse it before the checksum is read.
+		{"a block that decodes to more bytes than it promised", func(t testing.TB) []byte {
+			return readerBlock(t, 20, cat(lit6, m3Run33, eos))
+		}, ErrCorrupt},
+		{"bytes after the end-of-stream marker of a block", func(t testing.TB) []byte {
+			return readerBlock(t, 39, cat(lit6, m3Run33, eos, []byte{0xFF}))
+		}, ErrCorrupt},
+		{"a block in LZO-RLE bitstream version 1", func(t testing.TB) []byte {
+			return readerBlock(t, 39, cat([]byte{17, 1}, lit6, m3Run33, eos))
+		}, ErrBitstreamVersion},
 		{"a corrupt LZO1X payload", func(t testing.TB) []byte {
 			// A match instruction as the first byte of a block: there is no
 			// output behind it to copy from.

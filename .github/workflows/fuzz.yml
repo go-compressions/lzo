@@ -33,6 +33,13 @@ jobs:
       - uses: actions/setup-go@v7
         with: { go-version: '1.27.4' }
       - name: fuzz every target (found by parsing, not listed)
+        # fuzzrun has no minimise flag, so go test gets it through GOFLAGS. Without
+        # it the engine can spend almost the whole -fuzztime minimising the large
+        # whole-block seeds of FuzzDecodeBlockVsReference: measured by the lzo#22
+        # review, 42,283 executions in the first 3 s of a 60 s run and none in the
+        # other 57 s, against 5,148,693 executions with 10x.
+        env:
+          GOFLAGS: -fuzzminimizetime=10x
         run: go run github.com/go-fleettools/fuzzrun@v0.8.0 run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
       - name: upload the crasher
         if: failure()

@@ -58,17 +58,26 @@ func Decompress(src []byte, uncompressedLen int) ([]byte, error) {
 			ErrCorrupt, len(src), uncompressedLen, MaxExpansion)
 	}
 	dst := make([]byte, uncompressedLen)
+	if err := decodeExact(dst, src); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// decodeExact decodes src into dst, which must be filled exactly: a block that
+// produces more or fewer bytes than len(dst) is corrupt.
+func decodeExact(dst, src []byte) error {
 	n, err := DecodeBlock(dst, src)
 	if err != nil {
 		if errors.Is(err, ErrShortDst) {
-			return nil, fmt.Errorf("%w: the block produces more than the promised %d bytes", ErrCorrupt, uncompressedLen)
+			return fmt.Errorf("%w: the block produces more than the promised %d bytes", ErrCorrupt, len(dst))
 		}
-		return nil, err
+		return err
 	}
-	if n != uncompressedLen {
-		return nil, fmt.Errorf("%w: end-of-stream after %d bytes, want %d", ErrCorrupt, n, uncompressedLen)
+	if n != len(dst) {
+		return fmt.Errorf("%w: end-of-stream after %d bytes, want %d", ErrCorrupt, n, len(dst))
 	}
-	return dst, nil
+	return nil
 }
 
 // Instruction classes, counted in decoder.hits so that tests can assert which
@@ -92,8 +101,10 @@ const (
 	numOpClasses
 )
 
-// decoder holds one in-progress LZO1X block. It is reused across the blocks of
-// an lzop stream so that hits accumulate over the whole stream.
+// decoder is the careful reference decoder of one LZO1X block: it counts the
+// instruction classes it meets in hits. Only tests use it now, as the oracle
+// against which DecodeBlock is checked; the Reader and Decompress go through
+// DecodeBlock.
 type decoder struct {
 	src  []byte
 	dst  []byte

@@ -128,10 +128,23 @@ func TestCorpusReachesEveryInstructionClass(t *testing.T) {
 
 	for _, c := range lzopCorpus {
 		z := mustReader(t, fixture(t, c.lzo))
+		// The reader decodes with the fast decoder; the careful reference
+		// counts the instruction classes and must agree on the output.
+		z.(*reader).observe = func(comp, plain []byte) {
+			var d decoder
+			got := make([]byte, len(plain))
+			d.reset(comp, got)
+			if err := d.run(); err != nil {
+				t.Fatalf("%s: reference decoder: %v", c.lzo, err)
+			}
+			if err := d.finish(); err != nil || !bytes.Equal(got, plain) {
+				t.Fatalf("%s: reference decoder disagrees (%v)", c.lzo, err)
+			}
+			add(d.hits)
+		}
 		if _, err := io.ReadAll(z); err != nil {
 			t.Fatalf("%s: %v", c.lzo, err)
 		}
-		add(z.(*reader).dec.hits)
 	}
 	fromLzop := total
 
