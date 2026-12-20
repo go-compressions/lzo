@@ -1,6 +1,7 @@
 package lzo
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -49,9 +50,18 @@ func BenchmarkDecodeBlock(b *testing.B) {
 			}
 			out := make([]byte, count*bs+16)
 			b.Run(fmt.Sprintf("%s/%dK", name, bs>>10), func(b *testing.B) {
+				// Check the decoded bytes once, outside the timed loop: a
+				// benchmark of a decoder that returns garbage fast is worthless.
+				for i := 0; i < count; i++ {
+					if _, err := DecodeBlock(out[i*bs:(i+1)*bs], packed[off[i]:off[i+1]]); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if !bytes.Equal(out[:count*bs], src[:count*bs]) {
+					b.Fatal("DecodeBlock output differs from the source")
+				}
 				b.SetBytes(int64(count * bs))
 				b.ReportAllocs()
-				b.ReportMetric(float64(count*bs)/float64(len(packed)), "ratio")
 				for b.Loop() {
 					for i := 0; i < count; i++ {
 						if _, err := DecodeBlock(out[i*bs:(i+1)*bs], packed[off[i]:off[i+1]]); err != nil {
@@ -59,6 +69,8 @@ func BenchmarkDecodeBlock(b *testing.B) {
 						}
 					}
 				}
+				// After the loop: the first b.Loop() call resets the metrics.
+				b.ReportMetric(float64(count*bs)/float64(len(packed)), "ratio")
 			})
 		}
 	}
