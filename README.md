@@ -14,7 +14,7 @@ described under *Compressing*; the decoder API is:
 ```go
 func Decompress(src []byte, uncompressedLen int) ([]byte, error) // one LZO1X block
 func DecodeBlock(dst, src []byte) (int, error)                   // into your own buffer
-func NewReader(r io.Reader) (io.Reader, error)                   // an lzop stream
+func NewReader(r io.Reader, opts ...Option) (io.Reader, error)   // an lzop stream
 ```
 
 `DecodeBlock` allocates nothing and never reads or writes outside `src` and `dst`:
@@ -138,8 +138,9 @@ accepted block exceeds it, so the 255 is checked rather than trusted, and
 ```go
 func Compress(dst, src []byte) []byte                        // append one LZO1X block
 func MaxCompressedLen(n int) int                             // worst case, -1 if it overflows int
-func NewWriter(w io.Writer) *Writer                          // an lzop stream, 256 KiB blocks
-func NewWriterSize(w io.Writer, size int) (*Writer, error)   // 1 byte .. 64 MiB blocks
+func NewWriter(w io.Writer, opts ...Option) *Writer          // an lzop stream, 256 KiB blocks
+func NewWriterSize(w io.Writer, size int, opts ...Option) (*Writer, error) // 1 byte .. 64 MiB blocks
+func WithConcurrency(n int) Option                           // blocks in flight, see "Several cores"
 ```
 
 This package was decoder-only at first. The reason it now writes is one
@@ -189,6 +190,62 @@ liblzo2, lzop's sources and Linux `lib/lzo/*.c` are GPL and were **not** opened.
 Speed and ratio against `lzop -1` and `lzop -3` are in the pull request that
 added it (`LZO_COMPARE_LZOP=1 go test -run TestCompareLzop` regenerates the
 table).
+
+## Several cores
+
+lzop blocks are independent, so `NewWriter`, `NewWriterSize` and `NewReader`
+take `WithConcurrency(n)`: up to `n` blocks are compressed, or checked and
+decoded, at the same time and handed on in order. The default is
+`runtime.GOMAXPROCS(0)`; `WithConcurrency(1)` is the plain serial path; values
+below 1 mean the default and values above 256 are clamped.
+
+- The stream written is **byte-identical** for every `n` (tested for several
+  block sizes and write chunkings), and every checksum of the stream read is
+  still verified: a damaged stream gives the same bytes and the same error as
+  the serial reader (tested by flipping every byte and truncating at every
+  length).
+- Memory is bounded by `n` and the block size, not by the stream. The writer
+  holds at most `n+1` jobs, each a block of input plus a block of output, so
+  about `(n+1) × (B + MaxCompressedLen(B))` for block size `B`. The reader
+  holds at most `n` jobs and admits at most `max(n × 256 KiB, B)` of
+  uncompressed bytes in flight (one block is always admitted, whatever its
+  claimed size), with compressed bytes no larger than that; buffers above
+  1 MiB are not kept for reuse. A header that claims 64 MiB for a stream that
+  then ends still costs only the bytes that arrived (`TestConcurrentReaderRefusesClaimBombs`).
+- The concurrent reader reads up to `n` blocks ahead of the one being
+  returned; a failure of the source or of the stream is returned when the
+  reader reaches the block concerned, never earlier. The concurrent writer
+  reports a failure of its destination at a later `Write` or at `Close`, and
+  writes nothing after it; the serial writer reports it at the call that
+  failed.
+- Incompressible data, which the writer stores as is, does not speed up: the
+  work per block is smaller than the cost of handing it to another core.
+
+Measured on a 32-core amd64 VM (`offload-ccdps-4`, 8 cores granted, 1-minute
+load 2.6 at the start), median of 11 interleaved rounds, MB/s of uncompressed
+data, 256 KiB blocks. `lzop` 1.04 is the distro binary run as a process, on
+one core: **lzop has no multi-thread mode**, so the rows with `n > 1` compare
+this package on several cores with lzop on one, which is a throughput table and
+not a parity claim. Issue #19 (the single-core compressor, 0.70x of `lzop -1`)
+stays open.
+
+| corpus (MB) | | lzop -1 / -d | n=1 | n=2 | n=4 | n=8 |
+|---|---|---|---|---|---|---|
+| Go source (33.6) | compress | 256 | 179 | 332 | 577 | 613 |
+| | decompress | 263 | 649 | 854 | 1588 | 1330 |
+| `go` binary (17.3) | compress | 194 | 132 | 251 | 465 | 473 |
+| | decompress | 222 | 520 | 701 | 1258 | 1215 |
+| random (16.8) | compress | 962 | 4006 | 3191 | 2850 | 3147 |
+| | decompress | 1054 | 4067 | 3510 | 2584 | 2435 |
+
+Single core (`n=1`, the first column of numbers): decompression is 2.5x lzop,
+compression 0.70x (Go source) and 0.68x (binary), the figure #19 tracks; the
+ratio is 3.81 against lzop's 3.53 (Go source) and 1.84 against 1.78. Random
+data is stored by both and is a copy. Scaling stops at about 4 cores here; the
+producer goroutine's copy of the input into the job buffers and, on decoding,
+the source's own reads are serial, and no profile of that limit has been taken
+yet. `LZO_MEASURE_PARALLEL=1 go test -run TestMeasureParallel -v` regenerates
+the table (`LZO_CONCS=1,2,4,8` picks the values of `n`).
 
 ## How it works
 

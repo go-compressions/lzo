@@ -24,6 +24,17 @@ the minor.
 - Tests of the unchecked encoder: PROT_NONE guard pages on both buffers,
   exact-capacity and tight-bound buffers, `emitMatch` and `emitLiterals`
   against the portable encoder, a committed fuzz corpus; a `purego` CI lane.
+- `WithConcurrency` and a variadic `...Option` on `NewWriter`, `NewWriterSize`
+  and `NewReader`: lzop blocks are compressed, or verified and decoded, on
+  several cores and emitted in order. The default is `runtime.GOMAXPROCS(0)`,
+  `WithConcurrency(1)` is the serial path. The stream written is byte-identical
+  for every value, every checksum is still verified, memory is bounded by the
+  concurrency and the block size (formula in the README), and the reader keeps
+  refusing block headers that claim more than the stream delivers.
+- With concurrency above 1 (now the default), a `Writer` reports a failure of
+  its destination at a later `Write` or at `Close`, not at the call that
+  produced the block; a `Reader` reads up to `n` blocks ahead of the one it
+  returns. `WithConcurrency(1)` keeps the earlier behaviour exactly.
 
 ## v0.5.1 - 2026-12-20
 
