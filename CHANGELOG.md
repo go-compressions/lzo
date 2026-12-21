@@ -3,6 +3,17 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
+## Unreleased
+
+### Changed
+
+- `Compress` runs an unchecked encoder on amd64 and arm64 (not under the
+  `purego` tag): no bounds or capacity checks, the common literal and match
+  shapes written in place, the next probe's hash issued before the current
+  candidate is tested. Output is byte-identical to the portable encoder
+  (differential test and fuzz target). 1.31x faster on Go source, 1.33x on
+  an executable (AMD EPYC 7702, one core).
+
 ## v0.5.1 - 2026-12-20
 
 ### Changed

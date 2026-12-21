@@ -68,6 +68,12 @@ func MaxCompressedLen(n int) int {
 // positions modulo 2^32, which can only make a stale candidate fail the byte
 // comparison that every candidate undergoes, never produce a wrong match.
 func Compress(dst, src []byte) []byte {
+	return compress(dst, src)
+}
+
+// compressGo is the portable encoder: ordinary indexing and append. The
+// unchecked encoder in compress_unsafe.go produces the same bytes.
+func compressGo(dst, src []byte) []byte {
 	if b := MaxCompressedLen(len(src)); b > 0 {
 		dst = slices.Grow(dst, b)
 	}
