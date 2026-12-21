@@ -153,7 +153,29 @@ skip step through incompressible data. It emits literal runs and the M2, M3 and
 M4 matches. Its output is **a valid LZO1X stream, not liblzo2's byte-for-byte
 output**; it is accepted by `Decompress`, `DecodeBlock` and `lzop -d`, and
 deterministic. The worst case is `n + n/16 + 67` bytes (`MaxCompressedLen`),
-asserted by the tests. `Writer` stores a block verbatim when compressing does
+asserted by the tests. A `dst` with `MaxCompressedLen(len(src))` spare bytes is
+never reallocated (0 allocations; the block lands in it), and the bytes of that
+region past the returned slice are scratch the encoder may overwrite; nothing
+beyond it is touched. `src` must not change while `Compress` runs.
+
+On amd64 and arm64 the encoder is an unchecked loop (`compress_unsafe.go`):
+raw loads and stores, the common literal and match shapes written in place, a
+16-byte literal copy taken only while it fits under the bound, the next probe
+issued before the current candidate is tested. Every load is inside `src` by
+the loop condition and every store inside `dst`'s bound (tests run both ends
+against `PROT_NONE` pages, with exact-capacity buffers and with a bound forced
+to the output length). Other architectures and the `purego` tag use the
+portable encoder (`compress.go`), which is also the byte-for-byte oracle of
+the differential test and the fuzz target. Speed, AMD EPYC 7702, one core,
+Go 1.27.5, 128 KiB blocks, `BenchmarkCompressImpl` -count 10, host load 1,
+median: portable 346 and 256 MB/s, unchecked 447 and 328 MB/s on Go source and
+an executable (1.29x and 1.28x; ratio unchanged, 3.81 and 1.84). `lzop -1`, a
+black box, read 467 and 344 MB/s on the same two inputs in an earlier run
+(lzo#19), and 351 and 236 MB/s in a later piped run by the security review of
+#26, whose setup differs; against the earlier figures the encoder is at about
+0.96x and 0.95x of `lzop -1`, against the later ones above it. The gap is not
+closed (the variants were run one after the other, not round by round).
+`Writer` stores a block verbatim when compressing does
 not shrink it, writes the Adler-32 of each block's data, and refuses to write
 after `Close` (`ErrClosed`). `lzop -d` rejects blocks above 256 KiB ("block size
 too small"), so the default is exactly that; larger sizes are for readers that

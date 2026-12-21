@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("0123456789abcdefghi0123XYZuvwxyz!@#$%^&*()_+qwe0123XYZuvwxyz!@#$%^&*()_+qwe0123")

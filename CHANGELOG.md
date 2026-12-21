@@ -11,8 +11,19 @@ the minor.
   `purego` tag): no bounds or capacity checks, the common literal and match
   shapes written in place, the next probe's hash issued before the current
   candidate is tested. Output is byte-identical to the portable encoder
-  (differential test and fuzz target). 1.31x faster on Go source, 1.33x on
-  an executable (AMD EPYC 7702, one core).
+  (differential test and fuzz target). 1.29x faster on Go source, 1.28x on
+  an executable (AMD EPYC 7702, one core, median of 10).
+- Contract, now documented on `Compress`: a `dst` with `MaxCompressedLen`
+  spare bytes is used in place (0 allocations); the bytes past the result up to
+  `len(dst)+MaxCompressedLen` are scratch, nothing beyond is written; `src`
+  must not change during the call (a match is clamped to 4 bytes or more so the
+  output bound holds even then).
+
+### Added
+
+- Tests of the unchecked encoder: PROT_NONE guard pages on both buffers,
+  exact-capacity and tight-bound buffers, `emitMatch` and `emitLiterals`
+  against the portable encoder, a committed fuzz corpus; a `purego` CI lane.
 
 ## v0.5.1 - 2026-12-20
 

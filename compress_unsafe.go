@@ -8,10 +8,6 @@ import (
 	"unsafe"
 )
 
-// compressSlack is the room kept past MaxCompressedLen: the literal copy writes
-// 16 bytes at a time and may overshoot the logical end of a run by up to 15.
-const compressSlack = 32
-
 // compressBound is MaxCompressedLen behind a variable, so that a test can make
 // the bound "not exist" (which no real slice does on a 64-bit platform) and
 // exercise the portable fallback.
@@ -21,16 +17,28 @@ var compressBound = MaxCompressedLen
 // loads and stores are native. It is the loop of [compressGo] byte for byte
 // (the same probes, the same matches, the same output), with the per-access
 // bounds checks and the append capacity checks removed: the loop condition
-// proves every load is inside src, and dst is grown once, up front, past
-// [MaxCompressedLen] plus compressSlack, a bound the output never exceeds.
+// proves every load is inside src, and dst is grown once, up front, to hold
+// [MaxCompressedLen] more bytes (no growth when the caller sized it so), a bound
+// the output never exceeds.
+//
+// Two properties keep every store inside dst[len(dst):len(dst)+bound]:
+//   - the 16-byte literal copy, which may run past the end of a run, is taken
+//     only when 16 bytes still fit under that limit (lim), so the scratch it
+//     touches is the region the caller already owes the compressor, never the
+//     bytes beyond it;
+//   - a match is taken as at least 4 bytes long, which the candidate test
+//     guarantees unless src changes under the call; the clamp makes the
+//     output bound hold even then (the block is then garbage, but memory
+//     stays safe).
 func compress(dst, src []byte) []byte {
 	n := len(src)
 	b := compressBound(n)
 	if b < 0 {
 		return compressGo(dst, src)
 	}
-	dst = slices.Grow(dst, b+compressSlack)
+	dst = slices.Grow(dst, b)
 	o := len(dst)
+	lim := o + b
 	dp := unsafe.Pointer(unsafe.SliceData(dst))
 	sp := unsafe.Pointer(unsafe.SliceData(src))
 	last := -1
@@ -67,11 +75,15 @@ func compress(dst, src []byte) []byte {
 					} else {
 						l = matchLenUnsafe(sp, n, c, i)
 					}
+					// The candidate test proved 4 equal bytes, so l >= 4 always; the
+					// clamp only matters if src changes under the call, and keeps the
+					// output bound (a match never costs more than it consumes) true.
+					l = max(l, 4)
 					// The common shapes are written in place (a call spills every
 					// live register: Go has no callee-saved ones); the rest go
 					// through emitLiterals and emitMatch.
 					if k := i - lit; k != 0 {
-						if last >= 0 && k <= 16 && lit+16 <= n {
+						if last >= 0 && k <= 16 && lit+16 <= n && o+17 <= lim {
 							if k <= 3 {
 								*(*byte)(unsafe.Add(dp, last)) |= byte(k)
 							} else {
@@ -82,7 +94,7 @@ func compress(dst, src []byte) []byte {
 							*(*uint64)(unsafe.Add(dp, o+8)) = *(*uint64)(unsafe.Add(sp, lit+8))
 							o += k
 						} else {
-							o, last = emitLiterals(dp, o, last, sp, n, lit, i)
+							o, last = emitLiterals(dp, o, last, sp, n, lim, lit, i)
 						}
 					}
 					if dist := int(d); dist <= maxDistM2 && l <= 8 {
@@ -121,7 +133,7 @@ func compress(dst, src []byte) []byte {
 			i, v, h = ni, nv, nh
 		}
 	}
-	o, _ = emitLiterals(dp, o, last, sp, n, lit, n)
+	o, _ = emitLiterals(dp, o, last, sp, n, lim, lit, n)
 	*(*byte)(unsafe.Add(dp, o)) = 17
 	*(*byte)(unsafe.Add(dp, o+1)) = 0
 	*(*byte)(unsafe.Add(dp, o+2)) = 0
@@ -156,7 +168,8 @@ func putExt(dp unsafe.Pointer, o, t int) int {
 }
 
 // emitLiterals is encoder.literals for the run src[from:to].
-func emitLiterals(dp unsafe.Pointer, o, last int, sp unsafe.Pointer, sn, from, to int) (int, int) {
+// The 16-byte copy is used only while it stays under lim.
+func emitLiterals(dp unsafe.Pointer, o, last int, sp unsafe.Pointer, sn, lim, from, to int) (int, int) {
 	n := to - from
 	switch {
 	case n == 0:
@@ -178,7 +191,7 @@ func emitLiterals(dp unsafe.Pointer, o, last int, sp unsafe.Pointer, sn, from, t
 		*(*byte)(unsafe.Add(dp, o)) = 0
 		o = putExt(dp, o+1, n-18)
 	}
-	if n <= 16 && from+16 <= sn {
+	if n <= 16 && from+16 <= sn && o+16 <= lim {
 		*(*uint64)(unsafe.Add(dp, o)) = *(*uint64)(unsafe.Add(sp, from))
 		*(*uint64)(unsafe.Add(dp, o+8)) = *(*uint64)(unsafe.Add(sp, from+8))
 	} else {
@@ -187,20 +200,12 @@ func emitLiterals(dp unsafe.Pointer, o, last int, sp unsafe.Pointer, sn, from, t
 	return o + n, last
 }
 
-// emitMatch is encoder.match for a match of length l at distance d.
+// emitMatch is encoder.match for a match of length l at distance d, for the
+// shapes compress does not write in place: not (d <= maxDistM2 && l <= 8) and
+// not (d <= maxDistM3 && l <= 33).
 func emitMatch(dp unsafe.Pointer, o, l, d int) (int, int) {
 	var last int
 	switch {
-	case d <= maxDistM2 && l <= 8:
-		dd := d - 1
-		op := 64 + (l-3)<<5
-		if l > 4 {
-			op = 128 + (l-5)<<5
-		}
-		last = o
-		*(*byte)(unsafe.Add(dp, o)) = byte(op | (dd&7)<<2)
-		*(*byte)(unsafe.Add(dp, o+1)) = byte(dd >> 3)
-		return o + 2, last
 	case d <= maxDistM3:
 		dd := d - 1
 		if l <= 33 {
