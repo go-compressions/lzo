@@ -83,7 +83,8 @@ func BenchmarkCompressImpl(b *testing.B) {
 // the unchecked encoder must not run (it needs the bound to size its buffer),
 // and the portable one must answer with the same bytes.
 func TestCompressUnsafeFallsBackWithoutBound(t *testing.T) {
-	src := bytes.Repeat([]byte("fallback path "), 200)
+	src := make([]byte, 4000) // incompressible: the output outgrows a 31-byte buffer
+	rand.New(rand.NewSource(5)).Read(src)
 	want := compressGo(nil, src)
 	old := compressBound
 	defer func() { compressBound = old }()
