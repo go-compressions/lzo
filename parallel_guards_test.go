@@ -2,6 +2,7 @@ package lzo
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -135,5 +136,44 @@ func TestConcurrentWriterCloseStopsAtFailure(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestSerialWriterFillsBufferedBlock writes a block in pieces so that the
+// serial path completes it from its own buffer and resets the buffer.
+func TestSerialWriterFillsBufferedBlock(t *testing.T) {
+	data := shapedData(5000, 3)
+	stream := writeAll(t, data, 1024, 100, WithConcurrency(1))
+	for _, conc := range []int{1, 4} {
+		got, err := readConc(stream, conc)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("conc %d: %d bytes, %v", conc, len(got), err)
+		}
+	}
+	if !bytes.Equal(stream, writeAll(t, data, 1024, 0, WithConcurrency(1))) {
+		t.Fatal("chunked and whole writes differ")
+	}
+}
+
+// TestReaderDropsOversizedBuffers decodes blocks whose payload and output both
+// exceed maxRetained, so recycle drops both buffers instead of keeping them.
+func TestReaderDropsOversizedBuffers(t *testing.T) {
+	data := make([]byte, 3*(maxRetained+maxRetained/2))
+	rand.NewChaCha8([32]byte{1}).Read(data)
+	stream := writeAll(t, data, maxRetained+maxRetained/2, 0, WithConcurrency(2))
+	got, err := readConc(stream, 2)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("%d bytes, %v", len(got), err)
+	}
+}
+
+// TestReaderDropsOversizedOutputBuffers is the compressible twin: the decoded
+// block is large while its payload is small, so only the output buffer is dropped.
+func TestReaderDropsOversizedOutputBuffers(t *testing.T) {
+	data := make([]byte, 3*(maxRetained+maxRetained/2))
+	stream := writeAll(t, data, maxRetained+maxRetained/2, 0, WithConcurrency(2))
+	got, err := readConc(stream, 2)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("%d bytes, %v", len(got), err)
 	}
 }
