@@ -32,22 +32,39 @@ type Writer struct {
 	started bool
 	closed  bool
 	err     error
+
+	// Concurrent mode (conc > 1): cur accumulates the next block, queue holds
+	// the blocks being compressed, oldest first, and free the recycled jobs.
+	conc  int
+	cur   *wjob
+	queue []*wjob
+	free  []*wjob
+}
+
+// wjob is one block on its way through the concurrent writer.
+type wjob struct {
+	plain   []byte
+	comp    []byte
+	payload []byte // comp, or plain when the block did not shrink
+	hdr     [12]byte
+	done    chan struct{}
 }
 
 // NewWriter returns a Writer producing an lzop stream with blocks of
 // [DefaultBlockSize]. Nothing is written to w until the first Write or Close.
-func NewWriter(w io.Writer) *Writer {
-	z, _ := NewWriterSize(w, DefaultBlockSize)
+// Blocks are compressed concurrently; see [WithConcurrency].
+func NewWriter(w io.Writer, opts ...Option) *Writer {
+	z, _ := NewWriterSize(w, DefaultBlockSize, opts...)
 	return z
 }
 
 // NewWriterSize is [NewWriter] with a chosen uncompressed block size, which
 // must lie in 1..64 MiB, else the error is [ErrBlockSize].
-func NewWriterSize(w io.Writer, blockSize int) (*Writer, error) {
+func NewWriterSize(w io.Writer, blockSize int, opts ...Option) (*Writer, error) {
 	if blockSize < 1 || blockSize > maxBlockSize {
 		return nil, fmt.Errorf("%w: %d", ErrBlockSize, blockSize)
 	}
-	return &Writer{w: w, size: blockSize}, nil
+	return &Writer{w: w, size: blockSize, conc: resolve(opts).concurrency}, nil
 }
 
 // The header this writer emits, field by field. Values were taken from the
@@ -99,6 +116,9 @@ func (z *Writer) Write(p []byte) (int, error) {
 			return 0, z.err
 		}
 	}
+	if z.conc > 1 {
+		return z.writeConcurrent(p)
+	}
 	total := 0
 	for len(p) > 0 {
 		room := z.size - len(z.buf)
@@ -141,7 +161,18 @@ func (z *Writer) Close() error {
 			return z.err
 		}
 	}
-	if len(z.buf) > 0 {
+	if z.conc > 1 {
+		if z.cur != nil && len(z.cur.plain) > 0 {
+			if z.err = z.submit(); z.err != nil {
+				return z.err
+			}
+		}
+		for len(z.queue) > 0 {
+			if z.err = z.drain(); z.err != nil {
+				return z.err
+			}
+		}
+	} else if len(z.buf) > 0 {
 		if z.err = z.block(z.buf); z.err != nil {
 			return z.err
 		}
@@ -151,22 +182,97 @@ func (z *Writer) Close() error {
 	return z.err
 }
 
-// block writes one block: both lengths, the Adler-32 of the data, the payload.
-// A block that does not shrink is stored, which the reader recognises by the
-// two lengths being equal.
-func (z *Writer) block(plain []byte) error {
-	z.comp = Compress(z.comp[:0], plain)
-	payload := z.comp
+// encode compresses plain into comp's storage and returns the block header
+// (both lengths and the Adler-32 of the data), the payload and the storage to
+// reuse. A block that does not shrink is stored, which the reader recognises by
+// the two lengths being equal.
+func encode(comp, plain []byte) (h [12]byte, payload, storage []byte) {
+	storage = Compress(comp[:0], plain)
+	payload = storage
 	if len(payload) >= len(plain) {
 		payload = plain
 	}
-	var h [12]byte
 	binary.BigEndian.PutUint32(h[0:], uint32(len(plain)))
 	binary.BigEndian.PutUint32(h[4:], uint32(len(payload)))
 	binary.BigEndian.PutUint32(h[8:], adler32.Checksum(plain))
+	return h, payload, storage
+}
+
+// block writes one block: both lengths, the Adler-32 of the data, the payload.
+func (z *Writer) block(plain []byte) error {
+	var h [12]byte
+	var payload []byte
+	h, payload, z.comp = encode(z.comp, plain)
 	if _, err := z.w.Write(h[:]); err != nil {
 		return err
 	}
 	_, err := z.w.Write(payload)
+	return err
+}
+
+// writeConcurrent is Write for conc > 1. The bytes are copied into the job's
+// own buffer because the caller may reuse p as soon as Write returns.
+func (z *Writer) writeConcurrent(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		if z.cur == nil {
+			z.cur = z.getJob()
+		}
+		n := min(z.size-len(z.cur.plain), len(p))
+		z.cur.plain = append(z.cur.plain, p[:n]...)
+		total += n
+		p = p[n:]
+		if len(z.cur.plain) == z.size {
+			if z.err = z.submit(); z.err != nil {
+				return total, z.err
+			}
+		}
+	}
+	return total, nil
+}
+
+func (z *Writer) getJob() *wjob {
+	if n := len(z.free); n > 0 {
+		j := z.free[n-1]
+		z.free = z.free[:n-1]
+		return j
+	}
+	// The buffer grows with the data actually written: a 64 MiB block size
+	// must not cost 64 MiB per job for a stream of ten bytes.
+	return &wjob{plain: make([]byte, 0, min(z.size, 64<<10))}
+}
+
+// submit starts compressing the current block. When conc blocks are already in
+// flight it first writes out the oldest, which bounds the memory held.
+func (z *Writer) submit() error {
+	j := z.cur
+	z.cur = nil
+	for len(z.queue) >= z.conc {
+		if err := z.drain(); err != nil {
+			return err
+		}
+	}
+	j.done = make(chan struct{})
+	z.queue = append(z.queue, j)
+	go func() {
+		j.hdr, j.payload, j.comp = encode(j.comp, j.plain)
+		close(j.done)
+	}()
+	return nil
+}
+
+// drain waits for the oldest block and writes it. The goroutines still running
+// on an error finish by themselves; none waits for a reader that left.
+func (z *Writer) drain() error {
+	j := z.queue[0]
+	copy(z.queue, z.queue[1:])
+	z.queue = z.queue[:len(z.queue)-1]
+	<-j.done
+	_, err := z.w.Write(j.hdr[:])
+	if err == nil {
+		_, err = z.w.Write(j.payload)
+	}
+	j.plain, j.payload = j.plain[:0], nil
+	z.free = append(z.free, j)
 	return err
 }
