@@ -79,6 +79,23 @@ func BenchmarkCompressImpl(b *testing.B) {
 	}
 }
 
+// TestCompressUnsafeFallsBackWithoutBound: when the size bound does not exist
+// the unchecked encoder must not run (it needs the bound to size its buffer),
+// and the portable one must answer with the same bytes.
+func TestCompressUnsafeFallsBackWithoutBound(t *testing.T) {
+	src := bytes.Repeat([]byte("fallback path "), 200)
+	want := compressGo(nil, src)
+	old := compressBound
+	defer func() { compressBound = old }()
+	compressBound = func(int) int { t.Helper(); return -1 }
+	// With no bound the unchecked path would size dst by -1+slack and write
+	// past it; a result equal to the oracle from a tiny dst proves the fallback.
+	got := compress(make([]byte, 0, 1), src)
+	if !bytes.Equal(got, want) {
+		t.Fatal("fallback output differs from the portable encoder")
+	}
+}
+
 func FuzzCompressUnsafeMatchesPortable(f *testing.F) {
 	f.Add([]byte(""))
 	f.Add([]byte("abcabcabcabcabcabcabcabc"))

@@ -12,6 +12,11 @@ import (
 // 16 bytes at a time and may overshoot the logical end of a run by up to 15.
 const compressSlack = 32
 
+// compressBound is MaxCompressedLen behind a variable, so that a test can make
+// the bound "not exist" (which no real slice does on a 64-bit platform) and
+// exercise the portable fallback.
+var compressBound = MaxCompressedLen
+
 // compress is the unchecked encoder for the architectures whose unaligned
 // loads and stores are native. It is the loop of [compressGo] byte for byte
 // (the same probes, the same matches, the same output), with the per-access
@@ -20,7 +25,7 @@ const compressSlack = 32
 // [MaxCompressedLen] plus compressSlack, a bound the output never exceeds.
 func compress(dst, src []byte) []byte {
 	n := len(src)
-	b := MaxCompressedLen(n)
+	b := compressBound(n)
 	if b < 0 {
 		return compressGo(dst, src)
 	}
