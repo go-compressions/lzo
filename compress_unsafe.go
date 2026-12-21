@@ -208,13 +208,9 @@ func emitMatch(dp unsafe.Pointer, o, l, d int) (int, int) {
 	switch {
 	case d <= maxDistM3:
 		dd := d - 1
-		if l <= 33 {
-			*(*byte)(unsafe.Add(dp, o)) = byte(32 + l - 2)
-			o++
-		} else {
-			*(*byte)(unsafe.Add(dp, o)) = 32
-			o = putExt(dp, o+1, l-33)
-		}
+		// l > 33 here: shorter M3 matches are written in place.
+		*(*byte)(unsafe.Add(dp, o)) = 32
+		o = putExt(dp, o+1, l-33)
 		last = o
 		*(*byte)(unsafe.Add(dp, o)) = byte(dd << 2)
 		*(*byte)(unsafe.Add(dp, o+1)) = byte(dd >> 6)
