@@ -213,19 +213,18 @@ below 1 mean the default and values above 256 are clamped.
   per job, so a stream that mixes 1 MiB blocks and small ones retains at most
   `(n+1) × 512 KiB` (`TestReaderRetentionIsBounded`). The previous block's output is released before the next one is decoded.
   Measured peak live heap decoding six valid 64 MiB blocks of zeros (the
-  largest expansion), sampled while the collector runs often
-  (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): 64.8 MiB
-  at `n=1` and 130 and 137 MiB at `n=4` and `n=32`, that is one block at
-  `n=1` and two otherwise (a block above 256 KiB is dropped, and the next one
-  allocated while the collector frees it; a late collection can show a third
-  on a loaded machine, 193 MiB at `n=32` on a macOS runner, and the test
-  allows three), not growing with `n`. A header
+  largest expansion), sampled after a forced collection
+  (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): about
+  64.5 MiB, one block, at `n=1`, 4, 32 and 256. Without the forced collection
+  a block dropped (above 256 KiB) and not yet freed shows as a second, and a
+  late collection as a third. The test allows two, whatever `n`. A header
   that claims 64 MiB for a stream that then ends still costs only the bytes
   that arrived (`TestConcurrentReaderRefusesClaimBombs`), and 40 such blocks
   are refused at every `n` under a 200 MiB limit
   (`TestConcurrentReaderRefusesBombsUnderLimit`). The limits are set with
-  `debug.SetMemoryLimit` in the tests, which is what `GOMEMLIMIT` sets; a
-  `ulimit -v` run was not made.
+  `debug.SetMemoryLimit` in the tests, which is what `GOMEMLIMIT` sets; the
+  address-space limit (`ulimit -v`) was exercised by the review of this
+  change, not by a test.
 - The concurrent reader reads up to `n` blocks ahead of the one being
   returned. The source is read on a goroutine of its own, so the reader never
   waits on a live source when it holds a block to hand out: a pipe that
@@ -235,7 +234,16 @@ below 1 mean the default and values above 256 are clamped.
   stream are read, never past the end marker, at every `n`: what follows is
   left in the source (`TestReaderLeavesWhatFollowsTheStream`). A failure of the source or
   of the stream is returned when the reader reaches the block concerned, never
-  earlier. A panic while decoding a block on a worker goroutine is returned
+  earlier. **Ownership of the source** (a change from v0.6.0, where the source
+  was read only inside `Read`): above `n=1`, between two `Read` calls the source
+  belongs to the reader, which may be reading it; once `Read` has returned an
+  error, `io.EOF` included, no read of the source is under way and none is
+  started again (the error is returned after the source has answered the read
+  in flight), so the source is the caller's again, without a race
+  (`TestReaderLeavesTheSourceAfterAnError`, under `-race`, at `n` = 1, 2, 4,
+  32 and the default). After a failure the source stands where `n=1` leaves
+  it, the end of the failing block, for a read failure; above `n=1` it stands
+  after the blocks read ahead of the failing one. A panic while decoding a block on a worker goroutine is returned
   as an error (`ErrCorrupt`); the same holds for the writer.
   The concurrent writer writes every finished block, in order, at the next
   `Write` and at `Flush`, so at most `n` blocks wait in the writer without

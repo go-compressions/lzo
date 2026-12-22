@@ -78,6 +78,16 @@ const maxBlockSize = 64 << 20
 // each on a goroutine that ends by itself, so a reader abandoned half-way leaks
 // nothing but a read the source has not returned from. It reads exactly the
 // bytes of the stream, never past the end marker, at every concurrency.
+//
+// Ownership of r: while the reader is in use, and between two calls to Read at
+// a concurrency above 1, r belongs to the reader, which may be reading ahead on
+// its own goroutine; the caller must not touch it. When Read has returned an
+// error, including io.EOF, no read of r is in flight and none is started
+// again, so r is the caller's: at a concurrency above 1 the Read that returns a
+// block's error first waits for the read that was under way, so that error
+// is returned after the source has answered it. At such a concurrency r is
+// then left after the blocks read ahead of the failing one, not at the end of
+// the failing block as at concurrency 1.
 func NewReader(r io.Reader, opts ...Option) (io.Reader, error) {
 	z := &reader{r: r, conc: resolve(opts).concurrency}
 	if err := z.readHeader(); err != nil {
@@ -399,11 +409,25 @@ fill:
 	z.inflight -= uint64(j.plainLen)
 	<-j.done
 	if j.err != nil {
+		// Once an error is returned nothing of the reader touches the source
+		// again: the read under way, for a later block, is waited for here.
+		z.settle()
 		return j.err
 	}
 	z.cur = j
 	z.consume(j)
 	return nil
+}
+
+// settle waits for the read under way, if any, and drops its result. It is
+// what makes the source the caller's again when Read returns an error: no read
+// is in flight and none is started after it.
+func (z *reader) settle() {
+	if z.rdone == nil {
+		return
+	}
+	<-z.rdone
+	z.rdone, z.rj, z.pending = nil, nil, nil
 }
 
 // run is process on a worker goroutine. A panic there would end the whole

@@ -230,10 +230,10 @@ func TestReaderRetentionIsBounded(t *testing.T) {
 }
 
 // peakHeap runs f and returns the highest live heap sampled while it ran, above
-// what was held before. The collector is made to run often, so that the dead
-// blocks it has not yet freed do not pass for live ones.
+// what was held before. A collection is forced before every sample, so that the
+// dead blocks the collector has not yet freed do not pass for live ones: what is
+// sampled is what the reader holds.
 func peakHeap(f func()) uint64 {
-	defer debug.SetGCPercent(debug.SetGCPercent(5))
 	runtime.GC()
 	var base runtime.MemStats
 	runtime.ReadMemStats(&base)
@@ -241,6 +241,7 @@ func peakHeap(f func()) uint64 {
 	go func() {
 		var peak uint64
 		for {
+			runtime.GC()
 			var m runtime.MemStats
 			runtime.ReadMemStats(&m)
 			peak = max(peak, m.HeapAlloc)
@@ -248,7 +249,7 @@ func peakHeap(f func()) uint64 {
 			case <-stop:
 				done <- peak
 				return
-			case <-time.After(200 * time.Microsecond):
+			case <-time.After(time.Millisecond):
 			}
 		}
 	}()
@@ -289,7 +290,7 @@ func TestConcurrentReaderPeakHeapUnderLimit(t *testing.T) {
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1))
 	debug.SetMemoryLimit(320 << 20)
 	var serial uint64
-	for _, conc := range []int{1, 4, 32} {
+	for _, conc := range []int{1, 4, 32, 256} {
 		var err error
 		peak := peakHeap(func() {
 			var z io.Reader
@@ -311,13 +312,12 @@ func TestConcurrentReaderPeakHeapUnderLimit(t *testing.T) {
 		if conc == 4 {
 			serial = peak
 		}
-		// The collector's timing moves the peak by a block (a block freed late is
-		// still on the heap when the next one is allocated: 3 blocks were seen on a
-		// loaded macOS runner); a reader that held conc blocks is 6 here, 32 asked.
-		if conc == 32 && peak > serial+maxBlockSize+16<<20 {
-			t.Errorf("conc 32: peak %d bytes, over the concurrency-4 peak %d plus a block and 16 MiB", peak, serial)
+		// A collection is forced before each sample, so the peak is what is held. A
+		// reader that held conc blocks would be 6 here, 32 or 256 asked.
+		if conc >= 32 && peak > serial+16<<20 {
+			t.Errorf("conc %d: peak %d bytes, over the concurrency-4 peak %d plus 16 MiB", conc, peak, serial)
 		}
-		if limit := uint64(3*maxBlockSize + 16<<20); peak > limit {
+		if limit := uint64(2*maxBlockSize + 16<<20); peak > limit {
 			t.Errorf("conc %d: peak %d bytes, over %d", conc, peak, limit)
 		}
 	}
