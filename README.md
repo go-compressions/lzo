@@ -215,9 +215,9 @@ below 1 mean the default and values above 256 are clamped.
   Measured peak live heap decoding six valid 64 MiB blocks of zeros (the
   largest expansion), sampled after a forced collection
   (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): about
-  64.5 MiB, one block, at `n=1`, 4, 32 and 256. Without the forced collection
-  a block dropped (above 256 KiB) and not yet freed shows as a second, and a
-  late collection as a third. The test allows two, whatever `n`. A header
+  64.5 MiB, one block, at `n=1`, 4, 32 and 256 (CI under `-race` saw 128.8
+  MiB, two blocks, once at `n=256`). Without the forced collection a late
+  collection shows as a third. The test allows two, whatever `n`. A header
   that claims 64 MiB for a stream that then ends still costs only the bytes
   that arrived (`TestConcurrentReaderRefusesClaimBombs`), and 40 such blocks
   are refused at every `n` under a 200 MiB limit

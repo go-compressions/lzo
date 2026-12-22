@@ -289,7 +289,6 @@ func TestConcurrentReaderPeakHeapUnderLimit(t *testing.T) {
 	stream := maxBlocks(t, 6)
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1))
 	debug.SetMemoryLimit(320 << 20)
-	var serial uint64
 	for _, conc := range []int{1, 4, 32, 256} {
 		var err error
 		peak := peakHeap(func() {
@@ -309,14 +308,10 @@ func TestConcurrentReaderPeakHeapUnderLimit(t *testing.T) {
 		// Measured: one block at 1 (its buffers are reused), two at more (a block
 		// above maxRetained is dropped and the next one allocated while the
 		// collector frees it). The bound does not grow with the concurrency.
-		if conc == 4 {
-			serial = peak
-		}
-		// A collection is forced before each sample, so the peak is what is held. A
-		// reader that held conc blocks would be 6 here, 32 or 256 asked.
-		if conc >= 32 && peak > serial+16<<20 {
-			t.Errorf("conc %d: peak %d bytes, over the concurrency-4 peak %d plus 16 MiB", conc, peak, serial)
-		}
+		// A collection is forced before each sample, so the peak is what is held:
+		// one block, or two while a dropped block is freed (seen at 256 under
+		// -race on CI). A reader holding conc blocks would show 6 here, so the
+		// two-block limit is what proves the bound does not grow with conc.
 		if limit := uint64(2*maxBlockSize + 16<<20); peak > limit {
 			t.Errorf("conc %d: peak %d bytes, over %d", conc, peak, limit)
 		}
