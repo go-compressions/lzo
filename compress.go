@@ -61,6 +61,15 @@ func MaxCompressedLen(n int) int {
 // otherwise have to carry. The output is a valid LZO1X stream, not a copy of
 // any other implementation's output.
 //
+// Contract on the buffers. src must not be modified while Compress runs (a
+// concurrent write is a data race; on the architectures with the unchecked
+// encoder it cannot corrupt memory, but the block is then unspecified). The
+// bytes of dst between the end of the returned slice and
+// len(dst)+[MaxCompressedLen](len(src)) are scratch: Compress may overwrite them
+// (the unchecked encoder copies literals 16 bytes at a time), and never touches
+// anything beyond. A dst with that much spare capacity is not reallocated, and
+// the result then shares its backing array.
+//
 // The result is deterministic: the same src always gives the same block. The
 // output never exceeds [MaxCompressedLen](len(src)) bytes, and dst is grown
 // once, up front, to hold that much when the bound exists. Inputs of any
@@ -68,6 +77,12 @@ func MaxCompressedLen(n int) int {
 // positions modulo 2^32, which can only make a stale candidate fail the byte
 // comparison that every candidate undergoes, never produce a wrong match.
 func Compress(dst, src []byte) []byte {
+	return compress(dst, src)
+}
+
+// compressGo is the portable encoder: ordinary indexing and append. The
+// unchecked encoder in compress_unsafe.go produces the same bytes.
+func compressGo(dst, src []byte) []byte {
 	if b := MaxCompressedLen(len(src)); b > 0 {
 		dst = slices.Grow(dst, b)
 	}
