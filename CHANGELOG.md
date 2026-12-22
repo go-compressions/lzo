@@ -37,8 +37,9 @@ the minor.
 - With concurrency above 1 (now the default), a `Writer` reports a failure of
   its destination at a later `Write`, `Flush` or `Close`, not at the call that
   produced the block; a `Reader` reads up to `n` blocks ahead of the one it
-  returns, only through blocks already received, so it never waits on a live
-  source for a block it already holds. A panic on a worker goroutine comes back
+  returns, reading the source on its own goroutine so it never waits on a live
+  source for a block it already holds, and never reading past the end marker
+  (whatever follows the stream is left in the source). A panic on a worker goroutine comes back
   as an error. Retained buffers are at most 256 KiB and the previous block's
   output is released before the next is decoded. `WithConcurrency(1)` keeps the
   earlier behaviour exactly.

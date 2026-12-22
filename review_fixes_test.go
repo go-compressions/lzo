@@ -1,7 +1,6 @@
 package lzo
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"io"
@@ -65,46 +64,139 @@ func TestConcurrentReaderDoesNotWaitOnLiveSource(t *testing.T) {
 	}
 }
 
-// ahead is true only when the whole next block, or the end marker, is buffered.
-func TestReaderAheadNeedsTheWholeBlock(t *testing.T) {
-	data := shapedData(2000, 12)
-	stream := writeAll(t, data, 1000, 0, WithConcurrency(1))
-	empty := writeAll(t, nil, 1000, 0, WithConcurrency(1))
-	hdr := len(empty) - 4
-	first := writeAll(t, data[:1000], 1000, 0, WithConcurrency(1))
-	frame := len(first) - 4 - hdr // the first block, lengths and checksum included
+// A Reader consumes the stream and nothing after it, at every concurrency: what
+// follows the end marker is still in the source, whether it is other data or
+// the next stream of a concatenation.
+func TestReaderLeavesWhatFollowsTheStream(t *testing.T) {
+	a := shapedData(5000, 21)
+	b := shapedData(3000, 22)
+	sa := writeAll(t, a, 1000, 0, WithConcurrency(1))
+	sb := writeAll(t, b, 1000, 0, WithConcurrency(1))
+	trailing := shapedData(5000, 23)
 
-	cases := []struct {
-		name string
-		have []byte
-		want bool
-	}{
-		{"nothing", nil, false},
-		{"three bytes", stream[hdr : hdr+3], false},
-		{"end marker", []byte{0, 0, 0, 0}, true},
-		{"four bytes of a block", stream[hdr : hdr+4], false},
-		{"lengths only", stream[hdr : hdr+8], false},
-		{"all but one byte", stream[hdr : hdr+frame-1], false},
-		{"the block", stream[hdr : hdr+frame], true},
-	}
-	for _, c := range cases {
-		z, err := NewReader(bytes.NewReader(append(append([]byte(nil), stream[:hdr]...), c.have...)), WithConcurrency(2))
+	for _, conc := range []int{1, 2, 4, 32, 0} {
+		var opts []Option
+		if conc > 0 {
+			opts = append(opts, WithConcurrency(conc))
+		}
+		// Trailing data of any kind.
+		src := bytes.NewReader(append(append([]byte(nil), sa...), trailing...))
+		z, err := NewReader(src, opts...)
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := z.(*reader)
-		if r.ahead() {
-			t.Fatalf("%s: ahead before any block was delivered", c.name)
+		if got, err := io.ReadAll(z); err != nil || !bytes.Equal(got, a) {
+			t.Fatalf("conc %d: %d bytes, %v", conc, len(got), err)
 		}
-		r.br = bufio.NewReaderSize(r.r, 4096)
-		r.r = r.br
-		if _, err := r.br.Peek(len(c.have)); err != nil && len(c.have) > 0 {
-			t.Fatal(err)
+		if src.Len() != len(trailing) {
+			t.Errorf("conc %d: %d bytes left in the source, want %d", conc, src.Len(), len(trailing))
 		}
-		if got := r.ahead(); got != c.want {
-			t.Errorf("%s: ahead = %v, want %v", c.name, got, c.want)
+		// Two streams one after the other.
+		src = bytes.NewReader(append(append([]byte(nil), sa...), sb...))
+		for i, want := range [][]byte{a, b} {
+			z, err := NewReader(src, opts...)
+			if err != nil {
+				t.Fatalf("conc %d: stream %d: %v", conc, i, err)
+			}
+			if got, err := io.ReadAll(z); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("conc %d: stream %d: %d bytes, %v", conc, i, len(got), err)
+			}
+		}
+		if src.Len() != 0 {
+			t.Errorf("conc %d: %d bytes left after both streams", conc, src.Len())
 		}
 	}
+}
+
+// A source that delivers a block and then only part of the next header, then
+// waits: the block is returned, and the end of the source ends the stream; the
+// reader never hangs on the half header.
+func TestReaderDoesNotHangOnPartialNextHeader(t *testing.T) {
+	data := shapedData(2000, 12)
+	stream := writeAll(t, data, 1000, 0, WithConcurrency(1))
+	one := writeAll(t, data[:1000], 1000, 0, WithConcurrency(1))
+	cut := len(one) - 4 // the header and the first block
+
+	for _, extra := range []int{1, 3, 4, 7, 8} {
+		for _, conc := range []int{2, 4, 0} {
+			pr, pw := io.Pipe()
+			release := make(chan struct{})
+			go func() {
+				pw.Write(stream[:cut+extra])
+				<-release
+				pw.Close() // the stream ends inside a block header
+			}()
+			var opts []Option
+			if conc > 0 {
+				opts = append(opts, WithConcurrency(conc))
+			}
+			z, err := NewReader(pr, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				n   int
+				err error
+			}
+			got := make(chan result, 1)
+			buf := make([]byte, 1000)
+			go func() {
+				n, err := io.ReadFull(z, buf)
+				got <- result{n, err}
+			}()
+			select {
+			case r := <-got:
+				if r.err != nil || !bytes.Equal(buf[:r.n], data[:1000]) {
+					t.Fatalf("extra %d conc %d: %d bytes, %v", extra, conc, r.n, r.err)
+				}
+			case <-time.After(10 * time.Second):
+				close(release)
+				t.Fatalf("extra %d conc %d: Read hung on a partial header", extra, conc)
+			}
+			close(release)
+			if _, err := io.ReadAll(z); !errors.Is(err, ErrHeader) {
+				t.Errorf("extra %d conc %d: the cut header gave %v, want ErrHeader", extra, conc, err)
+			}
+		}
+	}
+}
+
+// A source whose Read panics is an error of the stream, not a crash of the
+// process, at every concurrency.
+func TestReaderSourcePanicIsAnError(t *testing.T) {
+	stream := writeAll(t, shapedData(3000, 31), 1000, 0, WithConcurrency(1))
+	for _, conc := range []int{1, 2, 0} {
+		var opts []Option
+		if conc > 0 {
+			opts = append(opts, WithConcurrency(conc))
+		}
+		z, err := NewReader(&panicAfter{b: stream[:len(stream)-100]}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer func() {
+				if p := recover(); p != nil && conc != 1 {
+					t.Errorf("conc %d: the panic reached the caller: %v", conc, p)
+				}
+			}()
+			if _, err := io.ReadAll(z); err == nil {
+				t.Errorf("conc %d: no error after the source panicked", conc)
+			}
+		}()
+	}
+}
+
+// panicAfter serves b and then panics.
+type panicAfter struct{ b []byte }
+
+func (p *panicAfter) Read(q []byte) (int, error) {
+	if len(p.b) == 0 {
+		panic("source")
+	}
+	n := copy(q, p.b)
+	p.b = p.b[n:]
+	return n, nil
 }
 
 // What the free list keeps is bounded by the jobs, not by the biggest block seen.

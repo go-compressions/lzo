@@ -1,7 +1,6 @@
 package lzo
 
 import (
-	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -77,23 +76,15 @@ const maxBlockSize = 64 << 20
 // Blocks are decoded concurrently, in order and with every checksum verified;
 // see [WithConcurrency]. The reader then reads up to that many blocks ahead,
 // each on a goroutine that ends by itself, so a reader abandoned half-way leaks
-// nothing.
+// nothing but a read the source has not returned from. It reads exactly the
+// bytes of the stream, never past the end marker, at every concurrency.
 func NewReader(r io.Reader, opts ...Option) (io.Reader, error) {
 	z := &reader{r: r, conc: resolve(opts).concurrency}
 	if err := z.readHeader(); err != nil {
 		return nil, err
 	}
-	for _, f := range [...]uint32{fAdler32D, fCRC32D, fAdler32C, fCRC32C} {
-		if z.flags&f != 0 {
-			z.sumsLen += 4
-		}
-	}
 	return z, nil
 }
-
-// maxAheadBlocks bounds the buffer through which a concurrent reader finds out
-// which blocks have already arrived.
-const maxAheadBlocks = 32
 
 // rjob is one block on its way through the reader: read serially from the
 // source, then checked and decoded, possibly on another goroutine.
@@ -113,9 +104,6 @@ type reader struct {
 	flags uint32 // fixed once the header is read, so jobs may read it freely
 	conc  int
 
-	br      *bufio.Reader // the buffered source when conc > 1
-	sumsLen int           // bytes of checksums in each block header
-
 	// observe, set by tests only, sees every compressed block with its output.
 	observe func(comp, plain []byte)
 	// beforeProcess, set by tests only, runs on the worker goroutine.
@@ -134,6 +122,16 @@ type reader struct {
 	pending  *rjob  // a block whose header is read but whose payload waits for budget
 	inflight uint64 // uncompressed bytes claimed by the blocks in queue
 	readErr  error
+
+	// A read of the source is made on its own goroutine, so that the caller can
+	// be handed a block that is already decoded while the source is slow:
+	// rdone is non-nil while one runs, rj is the job it fills, rhdr says
+	// whether it reads the header or the payload, and rres is its result,
+	// valid once rdone is closed. Only that goroutine touches the source.
+	rdone chan struct{}
+	rj    *rjob
+	rhdr  bool
+	rres  error
 
 	// Observed while reading, for tests that have to prove a corpus reaches
 	// the paths it claims to.
@@ -351,29 +349,31 @@ func (z *reader) nextConcurrent() error {
 		z.cur = nil
 		// The previous output must not outlive the next block's decoding.
 		z.block, z.off = nil, 0
-		if z.br == nil {
-			// Reading ahead must never wait on a live source for a block that
-			// is not there yet. The buffer is how the reader knows what has
-			// arrived: it reads ahead only through blocks already buffered. It
-			// is made once a block has been delivered, so that a stream that
-			// fails at its first block never pays for it.
-			z.br = bufio.NewReaderSize(z.r, min(z.conc, maxAheadBlocks)*(DefaultBlockSize+64))
-			z.r = z.br
-		}
 	}
 	budget := uint64(z.conc) * DefaultBlockSize
 fill:
 	for z.readErr == nil && len(z.queue) < z.conc {
+		if z.rdone != nil {
+			// A read is under way. Wait for it only when there is nothing to
+			// hand out: once the oldest block is decoded it is returned, and
+			// the read goes on without it.
+			if len(z.queue) == 0 {
+				<-z.rdone
+			} else {
+				select {
+				case <-z.rdone:
+				case <-z.queue[0].done:
+					break fill
+				}
+			}
+			z.collect()
+			continue
+		}
 		if len(z.queue) > 0 {
 			select {
 			case <-z.queue[0].done:
 				break fill
 			default:
-			}
-			// A block is already in hand: another header may be read only when
-			// the whole block is buffered, so that reading cannot wait on the source.
-			if z.pending == nil && !z.ahead() {
-				break
 			}
 		}
 		if z.pending == nil {
@@ -382,26 +382,13 @@ fill:
 			} else {
 				z.pending = new(rjob)
 			}
-			if z.readErr = z.nextBlock(z.pending); z.readErr != nil {
-				z.recycle(z.pending)
-				z.pending = nil
-				break
-			}
+			z.startRead(z.pending, true)
+			continue
 		}
-		j := z.pending
-		if len(z.queue) > 0 && z.inflight+uint64(j.plainLen) > budget {
+		if len(z.queue) > 0 && z.inflight+uint64(z.pending.plainLen) > budget {
 			break
 		}
-		if z.readErr = z.readPayload(j, int(j.compLen)); z.readErr != nil {
-			z.recycle(j)
-			z.pending = nil
-			break
-		}
-		z.pending = nil
-		z.inflight += uint64(j.plainLen)
-		j.done = make(chan struct{})
-		z.queue = append(z.queue, j)
-		go z.run(j)
+		z.startRead(z.pending, false)
 	}
 	if len(z.queue) == 0 {
 		return z.readErr
@@ -437,28 +424,46 @@ func (z *reader) run(j *rjob) {
 	j.err = z.process(j)
 }
 
-// ahead reports whether the next block, header and payload, or the end marker,
-// is already in the buffer, so that reading it cannot wait on the source. A
-// header that does not fit the buffer is never "ahead"; it is read when its
-// turn comes.
-func (z *reader) ahead() bool {
-	if z.br == nil {
-		return false // nothing delivered yet: the first block is read as it comes
+// startRead reads the header or the payload of j from the source on a
+// goroutine. Exactly the bytes of the block are read, so the source is left at
+// the end marker. A panic of the source's Read comes back as the error, as it
+// cannot reach the caller from here.
+func (z *reader) startRead(j *rjob, header bool) {
+	done := make(chan struct{})
+	z.rdone, z.rj, z.rhdr = done, j, header
+	go func() {
+		defer close(done)
+		defer func() {
+			if p := recover(); p != nil {
+				z.rres = fmt.Errorf("lzo: panic while reading the source: %v", p)
+			}
+		}()
+		if header {
+			z.rres = z.nextBlock(j)
+		} else {
+			z.rres = z.readPayload(j, int(j.compLen))
+		}
+	}()
+}
+
+// collect takes the result of the read that has finished: a failure ends the
+// reading, a header leaves its job pending, a payload starts the job.
+func (z *reader) collect() {
+	j := z.rj
+	z.rdone, z.rj = nil, nil
+	if z.readErr = z.rres; z.readErr != nil {
+		z.recycle(j)
+		z.pending = nil
+		return
 	}
-	n := z.br.Buffered()
-	if n < 4 {
-		return false
+	if z.rhdr {
+		return
 	}
-	b, _ := z.br.Peek(4) // buffered bytes: Peek cannot fail
-	if binary.BigEndian.Uint32(b) == 0 {
-		return true
-	}
-	if n < 8 {
-		return false
-	}
-	b, _ = z.br.Peek(8)
-	compLen := uint64(binary.BigEndian.Uint32(b[4:]))
-	return uint64(n) >= 8+uint64(z.sumsLen)+compLen
+	z.pending = nil
+	z.inflight += uint64(j.plainLen)
+	j.done = make(chan struct{})
+	z.queue = append(z.queue, j)
+	go z.run(j)
 }
 
 // consume makes a block that has passed everything readable.

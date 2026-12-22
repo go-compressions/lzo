@@ -211,9 +211,7 @@ below 1 mean the default and values above 256 are clamped.
   block is always admitted, whatever its claimed size), with compressed bytes
   no larger than that. Buffers kept for reuse are at most 256 KiB each, two
   per job, so a stream that mixes 1 MiB blocks and small ones retains at most
-  `(n+1) × 512 KiB` (`TestReaderRetentionIsBounded`), and a read-ahead buffer
-  of `min(n, 32) × 256 KiB` is added once the first block has been delivered.
-  The previous block's output is released before the next one is decoded.
+  `(n+1) × 512 KiB` (`TestReaderRetentionIsBounded`). The previous block's output is released before the next one is decoded.
   Measured peak live heap decoding six valid 64 MiB blocks of zeros (the
   largest expansion), sampled while the collector runs often
   (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): 64.8 MiB
@@ -227,10 +225,13 @@ below 1 mean the default and values above 256 are clamped.
   `debug.SetMemoryLimit` in the tests, which is what `GOMEMLIMIT` sets; a
   `ulimit -v` run was not made.
 - The concurrent reader reads up to `n` blocks ahead of the one being
-  returned, but only through blocks that have already arrived: it never waits
-  on a live source for a block when it holds one to hand out, so a pipe that
+  returned. The source is read on a goroutine of its own, so the reader never
+  waits on a live source when it holds a block to hand out: a pipe that
   delivers one block and then pauses returns that block, as at `n=1`
-  (`TestConcurrentReaderDoesNotWaitOnLiveSource`). A failure of the source or
+  (`TestConcurrentReaderDoesNotWaitOnLiveSource`, and with half a header
+  pending `TestReaderDoesNotHangOnPartialNextHeader`). Exactly the bytes of the
+  stream are read, never past the end marker, at every `n`: what follows is
+  left in the source (`TestReaderLeavesWhatFollowsTheStream`). A failure of the source or
   of the stream is returned when the reader reaches the block concerned, never
   earlier. A panic while decoding a block on a worker goroutine is returned
   as an error (`ErrCorrupt`); the same holds for the writer.
