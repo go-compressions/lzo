@@ -42,9 +42,10 @@ the minor.
   (whatever follows the stream is left in the source). Behaviour change from
   v0.6.0: above 1, between two `Read` calls the source belongs to the reader;
   once `Read` has returned an error no read of the source is under way or
-  started again, so the caller owns it again, and after a decode or checksum
-  failure it stands after the blocks read ahead, not at the end of the failing
-  block. A panic on a worker goroutine comes back
+  started again, so the caller owns it again; a block error is withheld until
+  the read in flight returns, and after a decode or checksum failure the
+  position of the source is unspecified (it varies from run to run and can fall
+  between a block header and its payload). A panic on a worker goroutine comes back
   as an error. Retained buffers are at most 256 KiB and the previous block's
   output is released before the next is decoded. `WithConcurrency(1)` keeps the
   earlier behaviour exactly.

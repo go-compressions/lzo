@@ -311,8 +311,13 @@ func TestConcurrentReaderPeakHeapUnderLimit(t *testing.T) {
 		// A collection is forced before each sample, so the peak is what is held:
 		// one block, or two while a dropped block is freed (seen at 256 under
 		// -race on CI). A reader holding conc blocks would show 6 here, so the
-		// two-block limit is what proves the bound does not grow with conc.
-		if limit := uint64(2*maxBlockSize + 16<<20); peak > limit {
+		// two-block limit is what proves the bound does not grow with conc. At 1
+		// the buffers are reused and the bound is one block.
+		blocks := uint64(2)
+		if conc == 1 {
+			blocks = 1
+		}
+		if limit := blocks*maxBlockSize + 16<<20; peak > limit {
 			t.Errorf("conc %d: peak %d bytes, over %d", conc, peak, limit)
 		}
 	}

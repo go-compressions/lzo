@@ -217,7 +217,11 @@ below 1 mean the default and values above 256 are clamped.
   (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): about
   64.5 MiB, one block, at `n=1`, 4, 32 and 256 (CI under `-race` saw 128.8
   MiB, two blocks, once at `n=256`). Without the forced collection a late
-  collection shows as a third. The test allows two, whatever `n`. A header
+  collection shows as a third. The test allows one block at `n=1` and two
+  above. The plain bytes held at each return of `Read` are checked on the
+  structure, at `n` = 2, 4, 32 and 256 over blocks of 256 KiB to 16 MiB: never
+  more than the larger of `n` x 256 KiB and one block
+  (`TestConcurrentReaderHeldBytesBound`). A header
   that claims 64 MiB for a stream that then ends still costs only the bytes
   that arrived (`TestConcurrentReaderRefusesClaimBombs`), and 40 such blocks
   are refused at every `n` under a 200 MiB limit
@@ -239,11 +243,13 @@ below 1 mean the default and values above 256 are clamped.
   belongs to the reader, which may be reading it; once `Read` has returned an
   error, `io.EOF` included, no read of the source is under way and none is
   started again (the error is returned after the source has answered the read
-  in flight), so the source is the caller's again, without a race
+  in flight, so a block error is withheld until that read returns), so the
+  source is the caller's again, without a race
   (`TestReaderLeavesTheSourceAfterAnError`, under `-race`, at `n` = 1, 2, 4,
   32 and the default). After a failure the source stands where `n=1` leaves
-  it, the end of the failing block, for a read failure; above `n=1` it stands
-  after the blocks read ahead of the failing one. A panic while decoding a block on a worker goroutine is returned
+  it for a failure of the source itself; after a decode or checksum error
+  above `n=1` its position is **unspecified**: it varies from run to run and
+  can fall between a block header and its payload. A panic while decoding a block on a worker goroutine is returned
   as an error (`ErrCorrupt`); the same holds for the writer.
   The concurrent writer writes every finished block, in order, at the next
   `Write` and at `Flush`, so at most `n` blocks wait in the writer without

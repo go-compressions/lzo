@@ -85,9 +85,11 @@ const maxBlockSize = 64 << 20
 // error, including io.EOF, no read of r is in flight and none is started
 // again, so r is the caller's: at a concurrency above 1 the Read that returns a
 // block's error first waits for the read that was under way, so that error
-// is returned after the source has answered it. At such a concurrency r is
-// then left after the blocks read ahead of the failing one, not at the end of
-// the failing block as at concurrency 1.
+// is returned after the source has answered it, so a block error is withheld
+// until the read in flight returns. After a decode or checksum error at such a
+// concurrency the position of r is unspecified: it varies from run to run and
+// may fall between a block header and its payload. Only at concurrency 1, and
+// for an error of the source itself, is it where a sequential reader leaves it.
 func NewReader(r io.Reader, opts ...Option) (io.Reader, error) {
 	z := &reader{r: r, conc: resolve(opts).concurrency}
 	if err := z.readHeader(); err != nil {
