@@ -39,6 +39,9 @@ type Writer struct {
 	cur   *wjob
 	queue []*wjob
 	free  []*wjob
+
+	// beforeEncode, set by tests only, runs on the worker goroutine.
+	beforeEncode func()
 }
 
 // wjob is one block on its way through the concurrent writer.
@@ -47,6 +50,7 @@ type wjob struct {
 	comp    []byte
 	payload []byte // comp, or plain when the block did not shrink
 	hdr     [12]byte
+	err     error // a panic of the worker, reported when the block is written out
 	done    chan struct{}
 }
 
@@ -162,15 +166,8 @@ func (z *Writer) Close() error {
 		}
 	}
 	if z.conc > 1 {
-		if z.cur != nil && len(z.cur.plain) > 0 {
-			if z.err = z.submit(); z.err != nil {
-				return z.err
-			}
-		}
-		for len(z.queue) > 0 {
-			if z.err = z.drain(); z.err != nil {
-				return z.err
-			}
+		if z.err = z.flushConcurrent(); z.err != nil {
+			return z.err
 		}
 	} else if len(z.buf) > 0 {
 		if z.err = z.block(z.buf); z.err != nil {
@@ -214,6 +211,10 @@ func (z *Writer) block(plain []byte) error {
 // own buffer because the caller may reuse p as soon as Write returns.
 func (z *Writer) writeConcurrent(p []byte) (int, error) {
 	total := 0
+	// Blocks that finished since the last call go out now.
+	if z.err = z.drainDone(); z.err != nil {
+		return 0, z.err
+	}
 	for len(p) > 0 {
 		if z.cur == nil {
 			z.cur = z.getJob()
@@ -254,10 +255,86 @@ func (z *Writer) submit() error {
 	}
 	j.done = make(chan struct{})
 	z.queue = append(z.queue, j)
-	go func() {
-		j.hdr, j.payload, j.comp = encode(j.comp, j.plain)
-		close(j.done)
+	go z.encodeJob(j)
+	return nil
+}
+
+// encodeJob is encode on a worker goroutine. A panic there would end the whole
+// process instead of reaching the caller as it does at concurrency 1, so it
+// becomes the block's error, reported when the block is written out. (A fault of
+// the runtime itself, such as a bad memory access in an assembly kernel, is
+// fatal and cannot be recovered.)
+func (z *Writer) encodeJob(j *wjob) {
+	defer close(j.done)
+	defer func() {
+		if p := recover(); p != nil {
+			j.err = fmt.Errorf("lzo: panic while compressing a block: %v", p)
+		}
 	}()
+	if z.beforeEncode != nil {
+		z.beforeEncode()
+	}
+	j.hdr, j.payload, j.comp = encode(j.comp, j.plain)
+}
+
+// drainDone writes, in order, the oldest blocks that have already been
+// compressed, without waiting for the others, so that a block is on its way to
+// the destination as soon as it is ready and not when the queue is full.
+func (z *Writer) drainDone() error {
+	for len(z.queue) > 0 {
+		select {
+		case <-z.queue[0].done:
+			if err := z.drain(); err != nil {
+				return err
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// Flush writes every pending byte as a block, then every block still being
+// compressed, so that the destination holds all that was written so far. A block
+// cut early is shorter than the block size: Flush trades a little compression
+// for latency, and a stream flushed anywhere but at a block boundary is a
+// different, equally valid, lzop stream.
+func (z *Writer) Flush() error {
+	if z.closed {
+		return ErrClosed
+	}
+	if z.err != nil {
+		return z.err
+	}
+	if !z.started {
+		z.started = true
+		if z.err = z.writeHeader(); z.err != nil {
+			return z.err
+		}
+	}
+	if z.conc > 1 {
+		z.err = z.flushConcurrent()
+		return z.err
+	}
+	if len(z.buf) > 0 {
+		z.err = z.block(z.buf)
+		z.buf = z.buf[:0]
+	}
+	return z.err
+}
+
+// flushConcurrent submits the partial block and writes out the whole queue.
+func (z *Writer) flushConcurrent() error {
+	if z.cur != nil && len(z.cur.plain) > 0 {
+		if err := z.submit(); err != nil {
+			return err
+		}
+	}
+	for len(z.queue) > 0 {
+		if err := z.drain(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -268,10 +345,14 @@ func (z *Writer) drain() error {
 	copy(z.queue, z.queue[1:])
 	z.queue = z.queue[:len(z.queue)-1]
 	<-j.done
-	_, err := z.w.Write(j.hdr[:])
+	err := j.err
+	if err == nil {
+		_, err = z.w.Write(j.hdr[:])
+	}
 	if err == nil {
 		_, err = z.w.Write(j.payload)
 	}
+	j.err = nil
 	j.plain, j.payload = j.plain[:0], nil
 	z.free = append(z.free, j)
 	return err

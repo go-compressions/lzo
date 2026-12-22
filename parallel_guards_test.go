@@ -2,6 +2,7 @@ package lzo
 
 import (
 	"bytes"
+	"io"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -26,20 +27,21 @@ func (s *spyReader) Read(p []byte) (int, error) {
 // A concurrent reader reads ahead of what has been consumed; the serial one
 // does not. Two blocks of 16 MiB of zeros: decoding and checksumming the first
 // takes milliseconds, so the reader has time to ask the source for the second
-// one's header, which the serial reader never does after a one-byte Read.
+// one's header, which the serial reader never does after a one-byte Read. The
+// first block is read as it comes, so the test reads into the second one.
 func TestReaderReadsAheadOnlyWhenConcurrent(t *testing.T) {
 	if testing.Short() {
-		t.Skip("32 MiB stream")
+		t.Skip("48 MiB stream")
 	}
 	const block = 16 << 20
-	stream := writeAll(t, make([]byte, 2*block), block, 0, WithConcurrency(1))
+	stream := writeAll(t, make([]byte, 3*block), block, 0, WithConcurrency(1))
 	first := func(conc int) int64 {
 		src := &spyReader{r: bytes.NewReader(stream)}
 		z, err := NewReader(src, WithConcurrency(conc))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := z.Read(make([]byte, 1)); err != nil {
+		if _, err := io.ReadFull(z, make([]byte, block+1)); err != nil {
 			t.Fatal(err)
 		}
 		return src.far

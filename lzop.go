@@ -1,6 +1,7 @@
 package lzo
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -82,8 +83,17 @@ func NewReader(r io.Reader, opts ...Option) (io.Reader, error) {
 	if err := z.readHeader(); err != nil {
 		return nil, err
 	}
+	for _, f := range [...]uint32{fAdler32D, fCRC32D, fAdler32C, fCRC32C} {
+		if z.flags&f != 0 {
+			z.sumsLen += 4
+		}
+	}
 	return z, nil
 }
+
+// maxAheadBlocks bounds the buffer through which a concurrent reader finds out
+// which blocks have already arrived.
+const maxAheadBlocks = 32
 
 // rjob is one block on its way through the reader: read serially from the
 // source, then checked and decoded, possibly on another goroutine.
@@ -103,8 +113,13 @@ type reader struct {
 	flags uint32 // fixed once the header is read, so jobs may read it freely
 	conc  int
 
+	br      *bufio.Reader // the buffered source when conc > 1
+	sumsLen int           // bytes of checksums in each block header
+
 	// observe, set by tests only, sees every compressed block with its output.
 	observe func(comp, plain []byte)
+	// beforeProcess, set by tests only, runs on the worker goroutine.
+	beforeProcess func()
 
 	cur   *rjob  // the job whose output is being handed out
 	block []byte // the current block's bytes: a view of cur.out
@@ -310,7 +325,7 @@ func (z *reader) advance() error {
 // maxRetained is the largest buffer a concurrent reader keeps for reuse; a
 // bigger one is dropped, so that a few huge blocks cannot leave every job
 // holding 64 MiB for the rest of the stream.
-const maxRetained = 1 << 20
+const maxRetained = DefaultBlockSize
 
 // recycle returns a finished job to the free list.
 func (z *reader) recycle(j *rjob) {
@@ -334,6 +349,17 @@ func (z *reader) nextConcurrent() error {
 	if z.cur != nil {
 		z.recycle(z.cur)
 		z.cur = nil
+		// The previous output must not outlive the next block's decoding.
+		z.block, z.off = nil, 0
+		if z.br == nil {
+			// Reading ahead must never wait on a live source for a block that
+			// is not there yet. The buffer is how the reader knows what has
+			// arrived: it reads ahead only through blocks already buffered. It
+			// is made once a block has been delivered, so that a stream that
+			// fails at its first block never pays for it.
+			z.br = bufio.NewReaderSize(z.r, min(z.conc, maxAheadBlocks)*(DefaultBlockSize+64))
+			z.r = z.br
+		}
 	}
 	budget := uint64(z.conc) * DefaultBlockSize
 fill:
@@ -343,6 +369,11 @@ fill:
 			case <-z.queue[0].done:
 				break fill
 			default:
+			}
+			// A block is already in hand: another header may be read only when
+			// the whole block is buffered, so that reading cannot wait on the source.
+			if z.pending == nil && !z.ahead() {
+				break
 			}
 		}
 		if z.pending == nil {
@@ -370,10 +401,7 @@ fill:
 		z.inflight += uint64(j.plainLen)
 		j.done = make(chan struct{})
 		z.queue = append(z.queue, j)
-		go func() {
-			j.err = z.process(j)
-			close(j.done)
-		}()
+		go z.run(j)
 	}
 	if len(z.queue) == 0 {
 		return z.readErr
@@ -389,6 +417,48 @@ fill:
 	z.cur = j
 	z.consume(j)
 	return nil
+}
+
+// run is process on a worker goroutine. A panic there would end the whole
+// process instead of reaching the caller as it does at concurrency 1, so it is
+// turned into the block's error. (A fault of the runtime itself, such as a bad
+// memory access in an assembly kernel, is fatal and cannot be recovered.)
+func (z *reader) run(j *rjob) {
+	defer close(j.done)
+	defer func() {
+		if p := recover(); p != nil {
+			j.out = nil
+			j.err = fmt.Errorf("%w: panic while decoding a block: %v", ErrCorrupt, p)
+		}
+	}()
+	if z.beforeProcess != nil {
+		z.beforeProcess()
+	}
+	j.err = z.process(j)
+}
+
+// ahead reports whether the next block, header and payload, or the end marker,
+// is already in the buffer, so that reading it cannot wait on the source. A
+// header that does not fit the buffer is never "ahead"; it is read when its
+// turn comes.
+func (z *reader) ahead() bool {
+	if z.br == nil {
+		return false // nothing delivered yet: the first block is read as it comes
+	}
+	n := z.br.Buffered()
+	if n < 4 {
+		return false
+	}
+	b, _ := z.br.Peek(4) // buffered bytes: Peek cannot fail
+	if binary.BigEndian.Uint32(b) == 0 {
+		return true
+	}
+	if n < 8 {
+		return false
+	}
+	b, _ = z.br.Peek(8)
+	compLen := uint64(binary.BigEndian.Uint32(b[4:]))
+	return uint64(n) >= 8+uint64(z.sumsLen)+compLen
 }
 
 // consume makes a block that has passed everything readable.

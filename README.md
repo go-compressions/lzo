@@ -207,17 +207,43 @@ below 1 mean the default and values above 256 are clamped.
 - Memory is bounded by `n` and the block size, not by the stream. The writer
   holds at most `n+1` jobs, each a block of input plus a block of output, so
   about `(n+1) × (B + MaxCompressedLen(B))` for block size `B`. The reader
-  holds at most `n` jobs and admits at most `max(n × 256 KiB, B)` of
-  uncompressed bytes in flight (one block is always admitted, whatever its
-  claimed size), with compressed bytes no larger than that; buffers above
-  1 MiB are not kept for reuse. A header that claims 64 MiB for a stream that
-  then ends still costs only the bytes that arrived (`TestConcurrentReaderRefusesClaimBombs`).
+  admits at most `max(n × 256 KiB, B)` of uncompressed bytes in flight (one
+  block is always admitted, whatever its claimed size), with compressed bytes
+  no larger than that. Buffers kept for reuse are at most 256 KiB each, two
+  per job, so a stream that mixes 1 MiB blocks and small ones retains at most
+  `(n+1) × 512 KiB` (`TestReaderRetentionIsBounded`), and a read-ahead buffer
+  of `min(n, 32) × 256 KiB` is added once the first block has been delivered.
+  The previous block's output is released before the next one is decoded.
+  Measured peak live heap decoding six valid 64 MiB blocks of zeros (the
+  largest expansion), sampled while the collector runs often
+  (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): 64.8 MiB
+  at `n=1` and 130 and 137 MiB at `n=4` and `n=32`, that is one block at
+  `n=1` and two otherwise (a block above 256 KiB is dropped, and the next one
+  allocated while the collector frees it), not growing with `n`. A header
+  that claims 64 MiB for a stream that then ends still costs only the bytes
+  that arrived (`TestConcurrentReaderRefusesClaimBombs`), and 40 such blocks
+  are refused at every `n` under a 200 MiB limit
+  (`TestConcurrentReaderRefusesBombsUnderLimit`). The limits are set with
+  `debug.SetMemoryLimit` in the tests, which is what `GOMEMLIMIT` sets; a
+  `ulimit -v` run was not made.
 - The concurrent reader reads up to `n` blocks ahead of the one being
-  returned; a failure of the source or of the stream is returned when the
-  reader reaches the block concerned, never earlier. The concurrent writer
-  reports a failure of its destination at a later `Write` or at `Close`, and
-  writes nothing after it; the serial writer reports it at the call that
-  failed.
+  returned, but only through blocks that have already arrived: it never waits
+  on a live source for a block when it holds one to hand out, so a pipe that
+  delivers one block and then pauses returns that block, as at `n=1`
+  (`TestConcurrentReaderDoesNotWaitOnLiveSource`). A failure of the source or
+  of the stream is returned when the reader reaches the block concerned, never
+  earlier. A panic while decoding a block on a worker goroutine is returned
+  as an error (`ErrCorrupt`); the same holds for the writer.
+  The concurrent writer writes every finished block, in order, at the next
+  `Write` and at `Flush`, so at most `n` blocks wait in the writer without
+  having been compressed; it reports a failure of its destination at a later
+  `Write`, `Flush` or `Close`, and writes nothing after it; the serial writer
+  reports it at the call that failed. `Flush` writes the pending bytes as a
+  shorter block and every block in flight; a stream flushed other than at a
+  block boundary is a different, valid, stream. (A fault of the runtime
+  itself, such as a bad access in an assembly kernel, cannot be recovered and
+  ends the process; the tests run both ends of the encoder against
+  `PROT_NONE` pages to exclude it.)
 - Incompressible data, which the writer stores as is, does not speed up: the
   work per block is smaller than the cost of handing it to another core.
 

@@ -31,10 +31,17 @@ the minor.
   for every value, every checksum is still verified, memory is bounded by the
   concurrency and the block size (formula in the README), and the reader keeps
   refusing block headers that claim more than the stream delivers.
+- `Writer.Flush`: writes the pending bytes as a block and every block in
+  flight, so the destination holds all that was written. With concurrency above
+  1 a `Write` also writes the blocks that have finished, in order.
 - With concurrency above 1 (now the default), a `Writer` reports a failure of
-  its destination at a later `Write` or at `Close`, not at the call that
+  its destination at a later `Write`, `Flush` or `Close`, not at the call that
   produced the block; a `Reader` reads up to `n` blocks ahead of the one it
-  returns. `WithConcurrency(1)` keeps the earlier behaviour exactly.
+  returns, only through blocks already received, so it never waits on a live
+  source for a block it already holds. A panic on a worker goroutine comes back
+  as an error. Retained buffers are at most 256 KiB and the previous block's
+  output is released before the next is decoded. `WithConcurrency(1)` keeps the
+  earlier behaviour exactly.
 
 ## v0.5.1 - 2026-12-20
 
