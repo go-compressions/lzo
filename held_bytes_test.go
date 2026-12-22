@@ -9,8 +9,20 @@ import (
 // heldPlain is the uncompressed bytes a concurrent reader holds between two
 // calls of Read: the blocks queued, claimed or decoded, and the one being
 // handed out.
-func heldPlain(r *reader) uint64 {
-	held := r.inflight
+//
+// It is summed from the queue itself, not from r.inflight, which the admission
+// check reads: the test must not trust the bookkeeping it verifies. The
+// counter is asserted equal to the sum.
+func heldPlain(t *testing.T, r *reader, drift *bool) uint64 {
+	t.Helper()
+	var held uint64
+	for _, j := range r.queue {
+		held += uint64(j.plainLen)
+	}
+	if held != r.inflight && !*drift {
+		*drift = true
+		t.Errorf("queue holds %d bytes, inflight says %d", held, r.inflight)
+	}
 	if r.cur != nil {
 		held += uint64(r.cur.plainLen)
 	}
@@ -52,12 +64,13 @@ func TestConcurrentReaderHeldBytesBound(t *testing.T) {
 			r := z.(*reader)
 			limit := max(uint64(conc)*DefaultBlockSize, uint64(size))
 			var peak uint64
+			var drift bool
 			var n int64
 			p := make([]byte, 64<<10)
 			for {
 				m, err := z.Read(p)
 				n += int64(m)
-				peak = max(peak, heldPlain(r))
+				peak = max(peak, heldPlain(t, r, &drift))
 				if err == io.EOF {
 					break
 				}
