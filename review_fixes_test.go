@@ -311,10 +311,13 @@ func TestConcurrentReaderPeakHeapUnderLimit(t *testing.T) {
 		if conc == 4 {
 			serial = peak
 		}
-		if conc == 32 && peak > serial+16<<20 {
-			t.Errorf("conc 32: peak %d bytes, over the concurrency-4 peak %d plus 16 MiB", peak, serial)
+		// The collector's timing moves the peak by a block (a block freed late is
+		// still on the heap when the next one is allocated: 3 blocks were seen on a
+		// loaded macOS runner); a reader that held conc blocks is 6 here, 32 asked.
+		if conc == 32 && peak > serial+maxBlockSize+16<<20 {
+			t.Errorf("conc 32: peak %d bytes, over the concurrency-4 peak %d plus a block and 16 MiB", peak, serial)
 		}
-		if limit := uint64(2*maxBlockSize + 16<<20); peak > limit {
+		if limit := uint64(3*maxBlockSize + 16<<20); peak > limit {
 			t.Errorf("conc %d: peak %d bytes, over %d", conc, peak, limit)
 		}
 	}

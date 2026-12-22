@@ -217,7 +217,9 @@ below 1 mean the default and values above 256 are clamped.
   (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): 64.8 MiB
   at `n=1` and 130 and 137 MiB at `n=4` and `n=32`, that is one block at
   `n=1` and two otherwise (a block above 256 KiB is dropped, and the next one
-  allocated while the collector frees it), not growing with `n`. A header
+  allocated while the collector frees it; a late collection can show a third
+  on a loaded machine, 193 MiB at `n=32` on a macOS runner, and the test
+  allows three), not growing with `n`. A header
   that claims 64 MiB for a stream that then ends still costs only the bytes
   that arrived (`TestConcurrentReaderRefusesClaimBombs`), and 40 such blocks
   are refused at every `n` under a 200 MiB limit
