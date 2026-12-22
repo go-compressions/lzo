@@ -1,8 +1,10 @@
 package lzo
 
 import (
+	"fmt"
 	"io"
 	"math/rand/v2"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,6 +83,11 @@ func TestReaderLeavesTheSourceAfterAnError(t *testing.T) {
 			// Bounded, so that a Read that never returns is a failure, not a hang.
 			failed := make(chan error, 1)
 			go func() {
+				defer func() {
+					if p := recover(); p != nil {
+						failed <- fmt.Errorf("Read panicked: %v", p)
+					}
+				}()
 				var err error
 				for err == nil {
 					_, err = z.Read(buf)
@@ -91,6 +98,9 @@ func TestReaderLeavesTheSourceAfterAnError(t *testing.T) {
 			case err = <-failed:
 			case <-time.After(30 * time.Second):
 				t.Fatalf("%s, conc %d: Read did not return", c.name, conc)
+			}
+			if err != nil && strings.HasPrefix(err.Error(), "Read panicked") {
+				t.Fatalf("%s, conc %d: %v", c.name, conc, err)
 			}
 			if err == io.EOF {
 				t.Fatalf("%s, conc %d: the stream was read to its end", c.name, conc)
