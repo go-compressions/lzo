@@ -8,10 +8,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # No macOS lane: the package has no darwin-specific code, the arm64
+        # kernels are exercised by ubuntu-24.04-arm, and the hosted macOS job
+        # often got no runner at all, which blocked every merge for hours.
+        # decode_guardpage_test.go is the one test whose behaviour depends on
+        # the OS (16 KiB pages on Apple silicon); it reads os.Getpagesize() and
+        # is run on a Mac before each release.
         include:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
-          - { os: macos-latest, arch: arm64 }
           - { os: windows-latest, arch: amd64 }
     runs-on: ${{ matrix.os }}
     steps:
