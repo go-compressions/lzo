@@ -72,26 +72,78 @@ const maxBlockSize = 64 << 20
 // stored verbatim rather than compressed — which is what lzop does with
 // incompressible input. Such blocks are passed through, not handed to the
 // LZO1X decoder.
-func NewReader(r io.Reader) (io.Reader, error) {
-	z := &reader{r: r}
+//
+// Blocks are decoded concurrently, in order and with every checksum verified;
+// see [WithConcurrency]. The reader then reads up to that many blocks ahead,
+// each on a goroutine that ends by itself, so a reader abandoned half-way leaks
+// nothing but a read the source has not returned from. It reads exactly the
+// bytes of the stream, never past the end marker, at every concurrency.
+//
+// Ownership of r: while the reader is in use, and between two calls to Read at
+// a concurrency above 1, r belongs to the reader, which may be reading ahead on
+// its own goroutine; the caller must not touch it. When Read has returned an
+// error, including io.EOF, no read of r is in flight and none is started
+// again, so r is the caller's: at a concurrency above 1 the Read that returns a
+// block's error first waits for the read that was under way, so that error
+// is returned after the source has answered it, so a block error is withheld
+// until the read in flight returns. After a decode or checksum error at such a
+// concurrency the position of r is unspecified: it varies from run to run and
+// may fall between a block header and its payload. Only at concurrency 1, and
+// for an error of the source itself, is it where a sequential reader leaves it.
+func NewReader(r io.Reader, opts ...Option) (io.Reader, error) {
+	z := &reader{r: r, conc: resolve(opts).concurrency}
 	if err := z.readHeader(); err != nil {
 		return nil, err
 	}
 	return z, nil
 }
 
+// rjob is one block on its way through the reader: read serially from the
+// source, then checked and decoded, possibly on another goroutine.
+type rjob struct {
+	comp     []byte // the payload as read
+	plain    []byte // scratch for the decompressed bytes
+	out      []byte // the block's bytes: a view of plain or of comp
+	plainLen uint32
+	compLen  uint32
+	sums     [4]uint32 // data Adler-32, data CRC-32, compressed Adler-32, compressed CRC-32
+	err      error
+	done     chan struct{}
+}
+
 type reader struct {
 	r     io.Reader
-	flags uint32
+	flags uint32 // fixed once the header is read, so jobs may read it freely
+	conc  int
 
 	// observe, set by tests only, sees every compressed block with its output.
 	observe func(comp, plain []byte)
+	// beforeProcess, set by tests only, runs on the worker goroutine.
+	beforeProcess func()
 
-	plain []byte // scratch holding the decompressed bytes of the current block
-	comp  []byte // scratch holding the compressed bytes of the current block
-	block []byte // the current block's bytes: a view of plain or of comp
+	cur   *rjob  // the job whose output is being handed out
+	block []byte // the current block's bytes: a view of cur.out
 	off   int    // how much of block has been handed out
 	err   error
+
+	// Concurrent mode (conc > 1): queue holds the blocks being decoded, oldest
+	// first; free holds recycled jobs; readErr is the error, io.EOF included,
+	// that ended reading the source, delivered once the queue is empty.
+	queue    []*rjob
+	free     []*rjob
+	pending  *rjob  // a block whose header is read but whose payload waits for budget
+	inflight uint64 // uncompressed bytes claimed by the blocks in queue
+	readErr  error
+
+	// A read of the source is made on its own goroutine, so that the caller can
+	// be handed a block that is already decoded while the source is slow:
+	// rdone is non-nil while one runs, rj is the job it fills, rhdr says
+	// whether it reads the header or the payload, and rres is its result,
+	// valid once rdone is closed. Only that goroutine touches the source.
+	rdone chan struct{}
+	rj    *rjob
+	rhdr  bool
+	rres  error
 
 	// Observed while reading, for tests that have to prove a corpus reaches
 	// the paths it claims to.
@@ -106,7 +158,7 @@ func (z *reader) Read(p []byte) (int, error) {
 		return 0, z.err
 	}
 	if z.off >= len(z.block) {
-		if err := z.nextBlock(); err != nil {
+		if err := z.advance(); err != nil {
 			z.err = err
 			z.block, z.off = nil, 0
 			return 0, err
@@ -253,7 +305,209 @@ func verify(data []byte, sum uint32, present bool, f func([]byte) uint32, what s
 	return nil
 }
 
-func (z *reader) nextBlock() error {
+// advance makes the next block readable, or returns the error that ends the
+// stream, io.EOF at its regular end.
+func (z *reader) advance() error {
+	if z.conc > 1 {
+		return z.nextConcurrent()
+	}
+	j := z.cur
+	if j == nil {
+		j = new(rjob)
+		z.cur = j
+	}
+	if err := z.nextBlock(j); err != nil {
+		return err
+	}
+	// The block header is attacker-written: compLen can claim 64 MiB for a
+	// stream that ends right after it. The payload buffer therefore grows as
+	// bytes actually arrive instead of being sized by the claim.
+	if err := z.readPayload(j, int(j.compLen)); err != nil {
+		return err
+	}
+	if j.err = z.process(j); j.err != nil {
+		return j.err
+	}
+	z.consume(j)
+	return nil
+}
+
+// maxRetained is the largest buffer a concurrent reader keeps for reuse; a
+// bigger one is dropped, so that a few huge blocks cannot leave every job
+// holding 64 MiB for the rest of the stream.
+const maxRetained = DefaultBlockSize
+
+// recycle returns a finished job to the free list.
+func (z *reader) recycle(j *rjob) {
+	if cap(j.comp) > maxRetained {
+		j.comp = nil
+	}
+	if cap(j.plain) > maxRetained {
+		j.plain = nil
+	}
+	j.out, j.err = nil, nil
+	z.free = append(z.free, j)
+}
+
+// nextConcurrent keeps blocks in flight, up to conc of them and up to conc
+// default-sized blocks of uncompressed data, and hands out the oldest. The second
+// limit is what keeps a stream of blocks that each claim 64 MiB from costing
+// conc times 64 MiB; one block is always admitted, whatever its size. It stops
+// reading ahead as soon as the oldest block is already decoded, so a source that
+// delivers slowly is not waited on more than necessary.
+func (z *reader) nextConcurrent() error {
+	if z.cur != nil {
+		z.recycle(z.cur)
+		z.cur = nil
+		// The previous output must not outlive the next block's decoding.
+		z.block, z.off = nil, 0
+	}
+	budget := uint64(z.conc) * DefaultBlockSize
+fill:
+	for z.readErr == nil && len(z.queue) < z.conc {
+		if z.rdone != nil {
+			// A read is under way. Wait for it only when there is nothing to
+			// hand out: once the oldest block is decoded it is returned, and
+			// the read goes on without it.
+			if len(z.queue) == 0 {
+				<-z.rdone
+			} else {
+				select {
+				case <-z.rdone:
+				case <-z.queue[0].done:
+					break fill
+				}
+			}
+			z.collect()
+			continue
+		}
+		if len(z.queue) > 0 {
+			select {
+			case <-z.queue[0].done:
+				break fill
+			default:
+			}
+		}
+		if z.pending == nil {
+			if n := len(z.free); n > 0 {
+				z.pending, z.free = z.free[n-1], z.free[:n-1]
+			} else {
+				z.pending = new(rjob)
+			}
+			z.startRead(z.pending, true)
+			continue
+		}
+		if len(z.queue) > 0 && z.inflight+uint64(z.pending.plainLen) > budget {
+			break
+		}
+		z.startRead(z.pending, false)
+	}
+	if len(z.queue) == 0 {
+		return z.readErr
+	}
+	j := z.queue[0]
+	copy(z.queue, z.queue[1:])
+	z.queue = z.queue[:len(z.queue)-1]
+	z.inflight -= uint64(j.plainLen)
+	<-j.done
+	if j.err != nil {
+		// Once an error is returned nothing of the reader touches the source
+		// again: the read under way, for a later block, is waited for here.
+		z.settle()
+		return j.err
+	}
+	z.cur = j
+	z.consume(j)
+	return nil
+}
+
+// settle waits for the read under way, if any, and drops its result. It is
+// what makes the source the caller's again when Read returns an error: no read
+// is in flight and none is started after it.
+func (z *reader) settle() {
+	if z.rdone == nil {
+		return
+	}
+	<-z.rdone
+	z.rdone, z.rj, z.pending = nil, nil, nil
+}
+
+// run is process on a worker goroutine. A panic there would end the whole
+// process instead of reaching the caller as it does at concurrency 1, so it is
+// turned into the block's error. (A fault of the runtime itself, such as a bad
+// memory access in an assembly kernel, is fatal and cannot be recovered.)
+func (z *reader) run(j *rjob) {
+	defer close(j.done)
+	defer func() {
+		if p := recover(); p != nil {
+			j.out = nil
+			j.err = fmt.Errorf("%w: panic while decoding a block: %v", ErrCorrupt, p)
+		}
+	}()
+	if z.beforeProcess != nil {
+		z.beforeProcess()
+	}
+	j.err = z.process(j)
+}
+
+// startRead reads the header or the payload of j from the source on a
+// goroutine. Exactly the bytes of the block are read, so the source is left at
+// the end marker. A panic of the source's Read comes back as the error, as it
+// cannot reach the caller from here.
+func (z *reader) startRead(j *rjob, header bool) {
+	done := make(chan struct{})
+	z.rdone, z.rj, z.rhdr = done, j, header
+	go func() {
+		defer close(done)
+		defer func() {
+			if p := recover(); p != nil {
+				z.rres = fmt.Errorf("lzo: panic while reading the source: %v", p)
+			}
+		}()
+		if header {
+			z.rres = z.nextBlock(j)
+		} else {
+			z.rres = z.readPayload(j, int(j.compLen))
+		}
+	}()
+}
+
+// collect takes the result of the read that has finished: a failure ends the
+// reading, a header leaves its job pending, a payload starts the job.
+func (z *reader) collect() {
+	j := z.rj
+	z.rdone, z.rj = nil, nil
+	if z.readErr = z.rres; z.readErr != nil {
+		z.recycle(j)
+		z.pending = nil
+		return
+	}
+	if z.rhdr {
+		return
+	}
+	z.pending = nil
+	z.inflight += uint64(j.plainLen)
+	j.done = make(chan struct{})
+	z.queue = append(z.queue, j)
+	go z.run(j)
+}
+
+// consume makes a block that has passed everything readable.
+func (z *reader) consume(j *rjob) {
+	if j.compLen == j.plainLen {
+		z.stored++
+	} else if z.observe != nil {
+		z.observe(j.comp, j.plain)
+	}
+	z.block = j.out
+	z.off = 0
+	z.blocks++
+}
+
+// nextBlock reads one block's lengths and checksums from the source into
+// j, validating the lengths; the payload stays unread. It returns io.EOF at the
+// end-of-stream marker.
+func (z *reader) nextBlock(j *rjob) error {
 	var b [4]byte
 	if err := z.readFull(b[:], "block uncompressed length"); err != nil {
 		return err
@@ -282,83 +536,74 @@ func (z *reader) nextBlock() error {
 			ErrHeader, compLen, plainLen, MaxExpansion)
 	}
 
-	plainAdler, hasPlainAdler, err := z.optionalSum(fAdler32D, "block data Adler-32")
-	if err != nil {
-		return err
+	for i, f := range [...]struct {
+		flag uint32
+		what string
+	}{
+		{fAdler32D, "block data Adler-32"},
+		{fCRC32D, "block data CRC-32"},
+		{fAdler32C, "compressed data Adler-32"},
+		{fCRC32C, "compressed data CRC-32"},
+	} {
+		var err error
+		if j.sums[i], _, err = z.optionalSum(f.flag, f.what); err != nil {
+			return err
+		}
 	}
-	plainCRC, hasPlainCRC, err := z.optionalSum(fCRC32D, "block data CRC-32")
-	if err != nil {
-		return err
-	}
-	compAdler, hasCompAdler, err := z.optionalSum(fAdler32C, "compressed data Adler-32")
-	if err != nil {
-		return err
-	}
-	compCRC, hasCompCRC, err := z.optionalSum(fCRC32C, "compressed data CRC-32")
-	if err != nil {
-		return err
-	}
+	j.plainLen, j.compLen = plainLen, compLen
+	return nil
+}
 
-	// The block header is attacker-written: compLen can claim 64 MiB for a
-	// stream that ends right after it. The payload buffer therefore grows as
-	// bytes actually arrive instead of being sized by the claim.
-	if err := z.readPayload(int(compLen)); err != nil {
+// process checks and decodes a block already read. It touches only j and the
+// fixed flags, so any number of jobs may run it at once. Only a block that
+// passes everything gets an out; the checks are those of the serial reader.
+func (z *reader) process(j *rjob) error {
+	if err := verify(j.comp, j.sums[2], z.flags&fAdler32C != 0, adler32.Checksum, "compressed data Adler-32"); err != nil {
 		return err
 	}
-	if err := verify(z.comp, compAdler, hasCompAdler, adler32.Checksum, "compressed data Adler-32"); err != nil {
-		return err
-	}
-	if err := verify(z.comp, compCRC, hasCompCRC, crc32.ChecksumIEEE, "compressed data CRC-32"); err != nil {
+	if err := verify(j.comp, j.sums[3], z.flags&fCRC32C != 0, crc32.ChecksumIEEE, "compressed data CRC-32"); err != nil {
 		return err
 	}
 
 	var plain []byte
-	if compLen == plainLen {
+	if j.compLen == j.plainLen {
 		// Stored, not compressed. lzop falls back to this whenever LZO1X would
 		// make the block bigger, which incompressible input always does. A
 		// decoder that hands these to the LZO1X decoder fails on random data.
-		z.stored++
-		plain = z.comp
+		plain = j.comp
 	} else {
-		z.plain = grow(z.plain, int(plainLen))
-		if err := decodeExact(z.plain, z.comp); err != nil {
+		j.plain = grow(j.plain, int(j.plainLen))
+		if err := decodeExact(j.plain, j.comp); err != nil {
 			return err
 		}
-		if z.observe != nil {
-			z.observe(z.comp, z.plain)
-		}
-		plain = z.plain
+		plain = j.plain
 	}
 
-	if err := verify(plain, plainAdler, hasPlainAdler, adler32.Checksum, "block data Adler-32"); err != nil {
+	if err := verify(plain, j.sums[0], z.flags&fAdler32D != 0, adler32.Checksum, "block data Adler-32"); err != nil {
 		return err
 	}
-	if err := verify(plain, plainCRC, hasPlainCRC, crc32.ChecksumIEEE, "block data CRC-32"); err != nil {
+	if err := verify(plain, j.sums[1], z.flags&fCRC32D != 0, crc32.ChecksumIEEE, "block data CRC-32"); err != nil {
 		return err
 	}
-
-	// Only a block that has passed everything becomes readable.
-	z.block = plain
-	z.off = 0
-	z.blocks++
+	j.out = plain
 	return nil
 }
 
-// readPayload reads exactly n bytes into z.comp. The buffer is reused across
+// readPayload reads exactly n bytes into j.comp. The buffer is reused across
 // blocks and, when it has to grow, grows by at most doubling per chunk read, so
 // the memory held is proportional to the bytes the stream really delivered,
 // never to the length a block header claimed.
-func (z *reader) readPayload(n int) error {
-	if cap(z.comp) >= n {
-		z.comp = z.comp[:n]
-		return z.readFull(z.comp, "block payload")
+func (z *reader) readPayload(j *rjob, n int) error {
+	if cap(j.comp) >= n {
+		j.comp = j.comp[:n]
+		return z.readFull(j.comp, "block payload")
 	}
-	z.comp = z.comp[:0]
-	for len(z.comp) < n {
-		chunk := min(n-len(z.comp), max(payloadChunk, len(z.comp)))
-		off := len(z.comp)
-		z.comp = append(z.comp, make([]byte, chunk)...)
-		if err := z.readFull(z.comp[off:], "block payload"); err != nil {
+	j.comp = j.comp[:0]
+	for len(j.comp) < n {
+		chunk := min(n-len(j.comp), max(payloadChunk, len(j.comp)))
+		off := len(j.comp)
+		j.comp = append(j.comp, make([]byte, chunk)...)
+		if err := z.readFull(j.comp[off:], "block payload"); err != nil {
 			return err
 		}
 	}

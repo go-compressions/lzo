@@ -14,7 +14,7 @@ described under *Compressing*; the decoder API is:
 ```go
 func Decompress(src []byte, uncompressedLen int) ([]byte, error) // one LZO1X block
 func DecodeBlock(dst, src []byte) (int, error)                   // into your own buffer
-func NewReader(r io.Reader) (io.Reader, error)                   // an lzop stream
+func NewReader(r io.Reader, opts ...Option) (io.Reader, error)   // an lzop stream
 ```
 
 `DecodeBlock` allocates nothing and never reads or writes outside `src` and `dst`:
@@ -138,8 +138,9 @@ accepted block exceeds it, so the 255 is checked rather than trusted, and
 ```go
 func Compress(dst, src []byte) []byte                        // append one LZO1X block
 func MaxCompressedLen(n int) int                             // worst case, -1 if it overflows int
-func NewWriter(w io.Writer) *Writer                          // an lzop stream, 256 KiB blocks
-func NewWriterSize(w io.Writer, size int) (*Writer, error)   // 1 byte .. 64 MiB blocks
+func NewWriter(w io.Writer, opts ...Option) *Writer          // an lzop stream, 256 KiB blocks
+func NewWriterSize(w io.Writer, size int, opts ...Option) (*Writer, error) // 1 byte .. 64 MiB blocks
+func WithConcurrency(n int) Option                           // blocks in flight, see "Several cores"
 ```
 
 This package was decoder-only at first. The reason it now writes is one
@@ -189,6 +190,105 @@ liblzo2, lzop's sources and Linux `lib/lzo/*.c` are GPL and were **not** opened.
 Speed and ratio against `lzop -1` and `lzop -3` are in the pull request that
 added it (`LZO_COMPARE_LZOP=1 go test -run TestCompareLzop` regenerates the
 table).
+
+## Several cores
+
+lzop blocks are independent, so `NewWriter`, `NewWriterSize` and `NewReader`
+take `WithConcurrency(n)`: up to `n` blocks are compressed, or checked and
+decoded, at the same time and handed on in order. The default is
+`runtime.GOMAXPROCS(0)`; `WithConcurrency(1)` is the plain serial path; values
+below 1 mean the default and values above 256 are clamped.
+
+- The stream written is **byte-identical** for every `n` (tested for several
+  block sizes and write chunkings), and every checksum of the stream read is
+  still verified: a damaged stream gives the same bytes and the same error as
+  the serial reader (tested by flipping every byte and truncating at every
+  length).
+- Memory is bounded by `n` and the block size, not by the stream. The writer
+  holds at most `n+1` jobs, each a block of input plus a block of output, so
+  about `(n+1) × (B + MaxCompressedLen(B))` for block size `B`. The reader
+  admits at most `max(n × 256 KiB, B)` of uncompressed bytes in flight (one
+  block is always admitted, whatever its claimed size), with compressed bytes
+  no larger than that. Buffers kept for reuse are at most 256 KiB each, two
+  per job, so a stream that mixes 1 MiB blocks and small ones retains at most
+  `(n+1) × 512 KiB` (`TestReaderRetentionIsBounded`). The previous block's output is released before the next one is decoded.
+  Measured peak live heap decoding six valid 64 MiB blocks of zeros (the
+  largest expansion), sampled after a forced collection
+  (`TestConcurrentReaderPeakHeapUnderLimit`, under a 320 MiB limit): about
+  64.5 MiB, one block, at `n=1`, 4, 32 and 256 (CI under `-race` saw 128.8
+  MiB, two blocks, once at `n=256`). Without the forced collection a late
+  collection shows as a third. The test allows one block at `n=1` and two
+  above. The plain bytes held at each return of `Read` are checked on the
+  structure, at `n` = 2, 4, 32 and 256 over blocks of 256 KiB to 16 MiB: never
+  more than the larger of `n` x 256 KiB and one block
+  (`TestConcurrentReaderHeldBytesBound`). A header
+  that claims 64 MiB for a stream that then ends still costs only the bytes
+  that arrived (`TestConcurrentReaderRefusesClaimBombs`), and 40 such blocks
+  are refused at every `n` under a 200 MiB limit
+  (`TestConcurrentReaderRefusesBombsUnderLimit`). The limits are set with
+  `debug.SetMemoryLimit` in the tests, which is what `GOMEMLIMIT` sets; the
+  address-space limit (`ulimit -v`) was exercised by the review of this
+  change, not by a test.
+- The concurrent reader reads up to `n` blocks ahead of the one being
+  returned. The source is read on a goroutine of its own, so the reader never
+  waits on a live source when it holds a block to hand out: a pipe that
+  delivers one block and then pauses returns that block, as at `n=1`
+  (`TestConcurrentReaderDoesNotWaitOnLiveSource`, and with half a header
+  pending `TestReaderDoesNotHangOnPartialNextHeader`). Exactly the bytes of the
+  stream are read, never past the end marker, at every `n`: what follows is
+  left in the source (`TestReaderLeavesWhatFollowsTheStream`). A failure of the source or
+  of the stream is returned when the reader reaches the block concerned, never
+  earlier. **Ownership of the source** (a change from v0.6.0, where the source
+  was read only inside `Read`): above `n=1`, between two `Read` calls the source
+  belongs to the reader, which may be reading it; once `Read` has returned an
+  error, `io.EOF` included, no read of the source is under way and none is
+  started again (the error is returned after the source has answered the read
+  in flight, so a block error is withheld until that read returns), so the
+  source is the caller's again, without a race
+  (`TestReaderLeavesTheSourceAfterAnError`, under `-race`, at `n` = 1, 2, 4,
+  32 and the default). After a failure the source stands where `n=1` leaves
+  it for a failure of the source itself; after a decode or checksum error
+  above `n=1` its position is **unspecified**: it varies from run to run and
+  can fall between a block header and its payload. A panic while decoding a block on a worker goroutine is returned
+  as an error (`ErrCorrupt`); the same holds for the writer.
+  The concurrent writer writes every finished block, in order, at the next
+  `Write` and at `Flush`, so at most `n` blocks wait in the writer without
+  having been compressed; it reports a failure of its destination at a later
+  `Write`, `Flush` or `Close`, and writes nothing after it; the serial writer
+  reports it at the call that failed. `Flush` writes the pending bytes as a
+  shorter block and every block in flight; a stream flushed other than at a
+  block boundary is a different, valid, stream. (A fault of the runtime
+  itself, such as a bad access in an assembly kernel, cannot be recovered and
+  ends the process; the tests run both ends of the encoder against
+  `PROT_NONE` pages to exclude it.)
+- Incompressible data, which the writer stores as is, does not speed up: the
+  work per block is smaller than the cost of handing it to another core.
+
+Measured on a 32-core amd64 VM (`offload-ccdps-4`, 8 cores granted, 1-minute
+load 2.6 at the start), median of 11 interleaved rounds, MB/s of uncompressed
+data, 256 KiB blocks. `lzop` 1.04 is the distro binary run as a process, on
+one core: **lzop has no multi-thread mode**, so the rows with `n > 1` compare
+this package on several cores with lzop on one, which is a throughput table and
+not a parity claim. Issue #19 (the single-core compressor, 0.70x of `lzop -1`)
+stays open.
+
+| corpus (MB) | | lzop -1 / -d | n=1 | n=2 | n=4 | n=8 |
+|---|---|---|---|---|---|---|
+| Go source (33.6) | compress | 256 | 179 | 332 | 577 | 613 |
+| | decompress | 263 | 649 | 854 | 1588 | 1330 |
+| `go` binary (17.3) | compress | 194 | 132 | 251 | 465 | 473 |
+| | decompress | 222 | 520 | 701 | 1258 | 1215 |
+| random (16.8) | compress | 962 | 4006 | 3191 | 2850 | 3147 |
+| | decompress | 1054 | 4067 | 3510 | 2584 | 2435 |
+
+Single core (`n=1`, the first column of numbers): decompression is 2.5x lzop,
+compression 0.70x (Go source) and 0.68x (binary), the figure #19 tracks; the
+ratio is 3.81 against lzop's 3.53 (Go source) and 1.84 against 1.78. Random
+data is stored by both and is a copy. Scaling stops at about 4 cores here; the
+producer goroutine's copy of the input into the job buffers and, on decoding,
+the source's own reads are serial, and no profile of that limit has been taken
+yet. `LZO_MEASURE_PARALLEL=1 go test -run TestMeasureParallel -v` regenerates
+the table (`LZO_CONCS=1,2,4,8` picks the values of `n`).
 
 ## How it works
 

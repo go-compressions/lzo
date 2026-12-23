@@ -3,7 +3,47 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
-## Unreleased
+## v0.7.0 - 2026-12-23
+
+### Added
+
+- `WithConcurrency` and a variadic `...Option` on `NewWriter`, `NewWriterSize`
+  and `NewReader`: lzop blocks are compressed, or verified and decoded, on
+  several cores and emitted in order. The default is `runtime.GOMAXPROCS(0)`,
+  `WithConcurrency(1)` is the serial path. The stream written is byte-identical
+  for every value, every checksum is still verified, memory is bounded by the
+  concurrency and the block size (formula in the README), and the reader keeps
+  refusing block headers that claim more than the stream delivers.
+- `Writer.Flush`: writes the pending bytes as a block and every block in
+  flight, so the destination holds all that was written. With concurrency above
+  1 a `Write` also writes the blocks that have finished, in order.
+- With concurrency above 1 (now the default), a `Writer` reports a failure of
+  its destination at a later `Write`, `Flush` or `Close`, not at the call that
+  produced the block; a `Reader` reads up to `n` blocks ahead of the one it
+  returns, reading the source on its own goroutine so it never waits on a live
+  source for a block it already holds, and never reading past the end marker
+  (whatever follows the stream is left in the source). Behaviour change from
+  v0.6.0: above 1, between two `Read` calls the source belongs to the reader;
+  once `Read` has returned an error no read of the source is under way or
+  started again, so the caller owns it again; a block error is withheld until
+  the read in flight returns, and after a decode or checksum failure the
+  position of the source is unspecified (it varies from run to run and can fall
+  between a block header and its payload). A panic on a worker goroutine comes back
+  as an error. Retained buffers are at most 256 KiB and the previous block's
+  output is released before the next is decoded. `WithConcurrency(1)` keeps the
+  earlier behaviour exactly.
+
+### Changed
+
+- CI no longer runs on hosted macOS: the package has no darwin-specific code
+  and arm64 is covered by the `ubuntu-24.04-arm` lane. The PROT_NONE guard-page
+  tests, whose mmap/mprotect behaviour differs between systems, are run on a
+  Mac by hand, and nothing enforces that run.
+
+## v0.6.0 - 2026-12-22
+
+The section was left under "Unreleased" when v0.6.0 was tagged; it is titled
+here after the fact.
 
 ### Changed
 

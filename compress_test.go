@@ -560,6 +560,15 @@ func (f *failAfter) Write(p []byte) (int, error) {
 }
 
 func TestWriterErrorsAreSticky(t *testing.T) {
+	// This test counts the writes that reach the destination after each failure,
+	// which is the serial writer's contract; the concurrent writer reports a
+	// failure later, at the next Write or at Close (TestConcurrentWriterErrors).
+	// Within this function the constructors are the serial ones.
+	pkgNewWriter, pkgNewWriterSize := NewWriter, NewWriterSize
+	NewWriter := func(w io.Writer) *Writer { return pkgNewWriter(w, WithConcurrency(1)) }
+	NewWriterSize := func(w io.Writer, n int) (*Writer, error) {
+		return pkgNewWriterSize(w, n, WithConcurrency(1))
+	}
 	// Failing at each write position: header, block header, payload, terminator.
 	for at := 0; at < 6; at++ {
 		w := &failAfter{n: at}
