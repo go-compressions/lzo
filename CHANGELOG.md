@@ -3,27 +3,10 @@
 Versions follow [semver](https://semver.org); below v1, a breaking change bumps
 the minor.
 
-## Unreleased
-
-### Changed
-
-- `Compress` runs an unchecked encoder on amd64 and arm64 (not under the
-  `purego` tag): no bounds or capacity checks, the common literal and match
-  shapes written in place, the next probe's hash issued before the current
-  candidate is tested. Output is byte-identical to the portable encoder
-  (differential test and fuzz target). 1.29x faster on Go source, 1.28x on
-  an executable (AMD EPYC 7702, one core, median of 10).
-- Contract, now documented on `Compress`: a `dst` with `MaxCompressedLen`
-  spare bytes is used in place (0 allocations); the bytes past the result up to
-  `len(dst)+MaxCompressedLen` are scratch, nothing beyond is written; `src`
-  must not change during the call (a match is clamped to 4 bytes or more so the
-  output bound holds even then).
+## v0.7.0 - 2026-12-23
 
 ### Added
 
-- Tests of the unchecked encoder: PROT_NONE guard pages on both buffers,
-  exact-capacity and tight-bound buffers, `emitMatch` and `emitLiterals`
-  against the portable encoder, a committed fuzz corpus; a `purego` CI lane.
 - `WithConcurrency` and a variadic `...Option` on `NewWriter`, `NewWriterSize`
   and `NewReader`: lzop blocks are compressed, or verified and decoded, on
   several cores and emitted in order. The default is `runtime.GOMAXPROCS(0)`,
@@ -49,6 +32,38 @@ the minor.
   as an error. Retained buffers are at most 256 KiB and the previous block's
   output is released before the next is decoded. `WithConcurrency(1)` keeps the
   earlier behaviour exactly.
+
+### Changed
+
+- CI no longer runs on hosted macOS: the package has no darwin-specific code
+  and arm64 is covered by the `ubuntu-24.04-arm` lane. The PROT_NONE guard-page
+  tests, whose mmap/mprotect behaviour differs between systems, are run on a
+  Mac by hand, and nothing enforces that run.
+
+## v0.6.0 - 2026-12-22
+
+The section was left under "Unreleased" when v0.6.0 was tagged; it is titled
+here after the fact.
+
+### Changed
+
+- `Compress` runs an unchecked encoder on amd64 and arm64 (not under the
+  `purego` tag): no bounds or capacity checks, the common literal and match
+  shapes written in place, the next probe's hash issued before the current
+  candidate is tested. Output is byte-identical to the portable encoder
+  (differential test and fuzz target). 1.29x faster on Go source, 1.28x on
+  an executable (AMD EPYC 7702, one core, median of 10).
+- Contract, now documented on `Compress`: a `dst` with `MaxCompressedLen`
+  spare bytes is used in place (0 allocations); the bytes past the result up to
+  `len(dst)+MaxCompressedLen` are scratch, nothing beyond is written; `src`
+  must not change during the call (a match is clamped to 4 bytes or more so the
+  output bound holds even then).
+
+### Added
+
+- Tests of the unchecked encoder: PROT_NONE guard pages on both buffers,
+  exact-capacity and tight-bound buffers, `emitMatch` and `emitLiterals`
+  against the portable encoder, a committed fuzz corpus; a `purego` CI lane.
 
 ## v0.5.1 - 2026-12-20
 
