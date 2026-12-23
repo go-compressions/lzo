@@ -11,9 +11,11 @@ jobs:
         # No macOS lane: the package has no darwin-specific code, the arm64
         # kernels are exercised by ubuntu-24.04-arm, and the hosted macOS job
         # often got no runner at all, which blocked every merge for hours.
-        # decode_guardpage_test.go is the one test whose behaviour depends on
-        # the OS (16 KiB pages on Apple silicon); it reads os.Getpagesize() and
-        # is run on a Mac before each release.
+        # What is lost is the darwin run of the guard-page tests (mmap and
+        # mprotect behave per OS): decode_guardpage_test.go and
+        # compress_unsafe_guardpage_test.go, the latter covering the unchecked
+        # arm64 encoder. They size buffers with syscall.Getpagesize(). Running
+        # them on a Mac is a MANUAL step before a release; nothing enforces it.
         include:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
