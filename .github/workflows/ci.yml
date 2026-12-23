@@ -8,10 +8,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # No macOS lane: the package has no darwin-specific code, the arm64
+        # kernels are exercised by ubuntu-24.04-arm, and the hosted macOS job
+        # often got no runner at all, which blocked every merge for hours.
+        # What is lost is the darwin run of the guard-page tests (mmap and
+        # mprotect behave per OS): decode_guardpage_test.go and
+        # compress_unsafe_guardpage_test.go, the latter covering the unchecked
+        # arm64 encoder. They size buffers with syscall.Getpagesize(). Running
+        # them on a Mac is a MANUAL step before a release; nothing enforces it.
         include:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
-          - { os: macos-latest, arch: arm64 }
           - { os: windows-latest, arch: amd64 }
     runs-on: ${{ matrix.os }}
     steps:
